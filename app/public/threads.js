@@ -498,6 +498,13 @@ export function createThreads({ registry = createCoreRegistry(), linePending = (
     o.replyTo = st.drafts.get(id)?.replyTo ?? null
     draft.value = st.drafts.get(id)?.text ?? summary?.draft ?? ''
     compose.restore(st.drafts.get(id)?.attachments ?? [])
+    // Opening a thread on desktop is a direct invitation to continue typing.
+    // Keep the request pending while the opening read leaves the composer
+    // disabled; afterRender applies it once the field is usable.
+    if (!focusMessage && !globalThis.matchMedia?.('(pointer: coarse)')?.matches) {
+      o.focusComposer = true
+      o.focusComposerOrigin = dom.activeElement ?? globalThis.document?.activeElement
+    }
     redraw()
     if (!st.fixture) agentDraftController.load(id)
     await readOpening(id, ticket, o, { savedVisit, summary, listing })
@@ -800,22 +807,8 @@ export function createThreads({ registry = createCoreRegistry(), linePending = (
     if (typeof options.draft === 'string' && options.draft) {
       draft.value = options.draft
       o.focusDraftEnd = true
-    }
+    } else o.focusDraft = true
     redraw()
-    setTimeout(() => {
-      if (st.open !== o) return
-      const field = compose.field()
-      if (o.focusDraftEnd) {
-        if (field && 'isConnected' in field && !field.isConnected) return
-        o.focusDraftEnd = false
-        compose.changed?.()
-        draft.focus()
-        draft.setSelectionRange(draft.value.length)
-        if (field && 'scrollTop' in field && 'scrollHeight' in field) field.scrollTop = field.scrollHeight
-      } else if (!options.draft) {
-        draft.focus()
-      }
-    }, 0)
     const source = options.source
     return transport('POST', source ? `${path(source.thread)}/branch` : '/threads',
       source ? { persona, message: source.id } : persona ? { persona } : {}).then((body) => {
@@ -824,15 +817,17 @@ export function createThreads({ registry = createCoreRegistry(), linePending = (
       if (ticket !== generation) { transport('DELETE', path(thread.id)).catch(() => {}).finally(() => refreshList()); return }
       if (source && !body.draft_reply) throw new Error('The runtime hasn’t opened a branch composer. Try again after it updates.')
       if (source && o.replyTo) o.replyTo = body.draft_reply
+      const active = dom.activeElement ?? globalThis.document?.activeElement
+      const field = compose.field()
+      const caret = active === field ? { start: draft.selectionStart } : null
       o.thread = thread; o.creating = false; o.madeHere = true; o.ordered_submissions = thread.ordered_submissions
       // Replacing `new-thread` with the real id remounts the thread key, which
       // drops focus and scroll on the kept composer field. Restore both if the
       // person hasn't moved focus elsewhere.
-      if (typeof options.draft === 'string' && options.draft) {
-        const active = globalThis.document?.activeElement
-        if (!active || active === globalThis.document?.body || active === compose.field() || !active.isConnected) {
-          o.focusDraftEnd = true
-        }
+      if (!active || active === dom.body || active === field || !active.isConnected) {
+        if (caret) o.focusDraftSelection = caret
+        if (o.focusDraftEnd) o.focusDraftEnd = true
+        else o.focusDraft = true
       }
       attachReplySteps(o)
       attachProse(o); if (!st.fixture) address(thread.id)
@@ -2707,7 +2702,7 @@ export function createThreads({ registry = createCoreRegistry(), linePending = (
     compose.field().__paintMention = decorateMention
     for (const node of compose.field().querySelectorAll?.('.mention') ?? []) decorateMention(node, node.textContent)
     const renderedComposer = compose.render({ sharedThread: true, record: { session_id: `thread:${o.thread.id}` }, agentId: o.thread.default,
-      disabled: o.sending || o.loading || o.refreshing || o.readFailed || o.creating || o.createFailed,
+      disabled: o.sending || o.loading || o.refreshing || o.readFailed || o.createFailed,
       readOnly: o.readFailed || o.sending || o.createFailed,
       requiresText: Boolean(o.replyTo?.thread),
       changePrompt: changeDraftPrompt(o),
@@ -2899,13 +2894,31 @@ export function createThreads({ registry = createCoreRegistry(), linePending = (
     }
     selection.paint()
     gesture.paint()
-    if (st.open?.focusDraftEnd && compose.field()?.isConnected) {
-      st.open.focusDraftEnd = false
+    const focusField = (field, end = false, selection = null) => {
+      if (!field?.isConnected || field.disabled || field.readOnly || field.getAttribute?.('contenteditable') === 'false') return false
       compose.changed?.()
-      draft.focus()
-      draft.setSelectionRange(draft.value.length)
-      const field = compose.field()
-      if (field && 'scrollTop' in field && 'scrollHeight' in field) field.scrollTop = field.scrollHeight
+      field.focus({ preventScroll: true })
+      if (selection && Number.isInteger(selection.start)) draft.setSelectionRange(selection.start)
+      else if (end) draft.setSelectionRange(draft.value.length)
+      if (end && 'scrollTop' in field && 'scrollHeight' in field) field.scrollTop = field.scrollHeight
+      return true
+    }
+    if (st.open?.focusDraftEnd || st.open?.focusDraft || st.open?.focusComposer) {
+      const o = st.open, field = compose.field()
+      const active = dom.activeElement ?? globalThis.document?.activeElement
+      const modal = dom.querySelector?.('[role="dialog"], dialog, [aria-modal="true"], [role="menu"], [role="listbox"]')
+      if (o.focusComposer) {
+        const origin = o.focusComposerOrigin
+        const moved = active && active !== origin && active !== dom.body && active !== field && active.isConnected
+        if (!st.wide || moved || modal) o.focusComposer = false
+        else if (field?.disabled || field?.readOnly || field?.getAttribute?.('contenteditable') === 'false') {
+          if (o.readFailed || o.createFailed) o.focusComposer = false
+        } else if (focusField(field)) o.focusComposer = false
+      } else if (!modal && focusField(field, o.focusDraftEnd, o.focusDraftSelection)) {
+        o.focusDraftEnd = false
+        o.focusDraft = false
+        o.focusDraftSelection = null
+      }
     }
     if (st.open?.focusReplyDraft) { compose.field().focus({ preventScroll: true }); st.open.focusReplyDraft = false }
     leanFaces()
