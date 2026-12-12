@@ -104,14 +104,32 @@ otherwise leaves it for `bin/sign-release` on the machine that holds the
 key ([docs/signing.md](signing.md)).
 
 After a release tag is pushed to `loamhq/loam`, the release path
-(`lib/loam_marketplace_pin.py`, called by the landing and by
-`bin/sign-release`) opens a pull request in `loamhq/marketplace` updating
-the Market reviewer's `review/config.json` to that named release commit,
-waits for `review-tests` and `review-proof` to pass, and merges it. If
-either check fails, the pull request stays open, `main` stays on the prior
-pin, and the failure is reported loudly in the release output (and through
-the install's attention seam on a landing). A scheduled fallback workflow
-(`.github/workflows/loam-pin.yml`) catches tags pushed outside that path.
+(both the landing in `lib/loam_worktree.py` and `bin/sign-release`) runs two
+follow-up steps outside the lock:
+
+1. **GitHub Release (`lib/loam_github_release.py`).** Publishes a GitHub
+   Release for the pushed tag on `loamhq/loam`, titled `Loam <version>`, with
+   the body read verbatim from `docs/releases/<version>.md` at the tag, and
+   marked **Latest** (`make_latest="true"`). Tags remain the source of truth
+   for `install.sh` and `loam update`; the GitHub Release only updates the
+   public page, repository sidebar, and watcher notifications. It authenticates
+   under the owner's own GitHub user account — never a bot or app account —
+   reusing the routed `loam_github_app` user token (with 401 refresh) and
+   falling back to `gh auth token` when run outside a Loam install, and verifies
+   both that the tag exists on GitHub and that `GET /user` is a `User` account
+   before creating. It is idempotent (skipping cleanly when a Release for that
+   tag already exists) and non-fatal: if publishing fails, the pushed release
+   tag is left intact, the failure is reported loudly (and through
+   `loam_attention` on a landing), and it can be retried with
+   `python3 lib/loam_github_release.py <version>`.
+2. **Market reviewer pin (`lib/loam_marketplace_pin.py`).** Opens a pull
+   request in `loamhq/marketplace` updating the Market reviewer's
+   `review/config.json` to that named release commit, waits for `review-tests`
+   and `review-proof` to pass, and merges it. If either check fails, the pull
+   request stays open, `main` stays on the prior pin, and the failure is
+   reported loudly in the release output (and through the install's attention
+   seam on a landing). A scheduled fallback workflow
+   (`.github/workflows/loam-pin.yml`) catches tags pushed outside that path.
 
 ## Contributor agreement records
 

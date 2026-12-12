@@ -167,9 +167,10 @@ merge + tests + push gate (or via pull request for adopted upstream repos).
   choices, isolated clones/walls/landing/push gate, job waiters, threadless
   result delivery and test-command preflight.
 - `lib/loam_commit_identity.py`, `lib/loam_git_identity.py`, `lib/loam_github.py`,
-  `lib/loam_github_app.py`, `lib/loam_ci.py`, `lib/loam_pr_target.py`,
-  `lib/loam_public_work.py` — commit attribution, GitHub repos/deploy keys,
-  GitHub App auth, PR CI checks, updating an existing PR and public-work checks.
+  `lib/loam_github_app.py`, `lib/loam_github_release.py`, `lib/loam_ci.py`,
+  `lib/loam_pr_target.py`, `lib/loam_public_work.py` — commit attribution,
+  GitHub repos/deploy keys, GitHub App auth, Loam GitHub Release publishing,
+  PR CI checks, updating an existing PR and public-work checks.
 
 ### 7. Plugins and the Market
 Entry points: `bin/loam-plugin`, `bin/loam-market`, `bin/plugin-gateway`,

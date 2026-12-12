@@ -25,6 +25,7 @@ import loam_engineer as eng
 import loam_ci
 import loam_commit_identity
 import loam_git_identity
+import loam_github_release
 import loam_lock
 import loam_marketplace_pin
 import loam_offline
@@ -2032,6 +2033,9 @@ def _land_once(project: eng.Project, record: dict, message: str, *,
                          require_tests=bool(release), retry_lock=queue_lock)
         rel = result.get("release") or {}
         if project.platform and rel.get("state") == "pushed" and rel.get("sha"):
+            gh_rel = _publish_github_release(repo, rel["tag"], rel["sha"], say=say)
+            if gh_rel is not None:
+                rel["github_release"] = gh_rel
             pin = _sync_marketplace_pin(repo, rel["tag"], rel["sha"], say=say)
             if pin is not None:
                 rel["marketplace_pin"] = pin
@@ -2228,6 +2232,28 @@ def sign_release(repo: Path, tag: str, sha: str, local: str | None) -> dict:
             "detail": f"signed by {res.get('principal')} ({res.get('fingerprint')})"}
 
 
+def _publish_github_release(repo: Path, tag: str, sha: str, *, say=None) -> dict | None:
+    """Publish the GitHub Release for a pushed Loam release tag.
+
+    Runs outside the project live lock. Skips offline tests and non-Loam
+    repositories; on failure, logs loudly and alerts the system persona via
+    loam_attention without rolling back or failing the release.
+    """
+    if os.environ.get("LOAM_GITHUB_RELEASE") == "0" or loam_offline.offline():
+        return None
+    if loam_marketplace_pin.repo_slug(repo) != loam_github_release.DEFAULT_REPO:
+        return None
+    if say:
+        say(f"landing: publishing GitHub Release for {tag}")
+    gh_rel = loam_github_release.publish_release(repo, tag, sha, say=say)
+    if gh_rel.get("state") == "failed":
+        if say:
+            say(f"WARNING: Release tag {tag} was pushed, but publishing the "
+                f"GitHub Release failed: {gh_rel.get('detail')}")
+        loam_github_release.notify_failure(gh_rel)
+    return gh_rel
+
+
 def _sync_marketplace_pin(repo: Path, tag: str, sha: str, *, say=None) -> dict | None:
     """Move the Market reviewer's Loam pin after a Loam release tag is pushed.
 
@@ -2254,6 +2280,17 @@ def release_section(release: dict | None) -> str:
     if release["state"] == "pushed":
         out = (f" **Release tag `{tag}` pushed** at `{sha}` "
                f"({release.get('detail')}).")
+        gh_rel = release.get("github_release")
+        if gh_rel:
+            gstate = gh_rel.get("state")
+            if gstate == "published":
+                out += f" GitHub Release published ({gh_rel.get('detail')})."
+            elif gstate == "exists":
+                out += f" GitHub Release already existed ({gh_rel.get('detail')})."
+            elif gstate == "failed":
+                out += (f" **GitHub Release for `{tag}` FAILED**: {gh_rel.get('detail')} "
+                        f"(the release tag itself is pushed; retry with "
+                        f"`python3 lib/loam_github_release.py {tag}`).")
         pin = release.get("marketplace_pin")
         if pin:
             pstate = pin.get("state")

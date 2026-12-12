@@ -139,7 +139,9 @@ release carries a key, the landing signs the tag as part of that step:
   It checks the commit is on `main`, its manifest says `0.3.0`, and its
   release notes have a section for the agent ([docs/maintainers.md](maintainers.md)). It shows
   what it is about to sign and asks. On a yes it signs, checks the signature
-  as the installs will, and pushes the tag.
+  as the installs will, pushes the tag, and (for `loamhq/loam`) publishes the
+  matching GitHub Release under the owner's GitHub user account and moves the
+  Market reviewer pin.
 
 A project whose tree has no `docs/releases/signers` tags as it always did.
 

@@ -37,6 +37,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import loam_github_release  # noqa: E402
 import loam_marketplace_pin  # noqa: E402
 import loam_offline  # noqa: E402
 import loam_release_notes  # noqa: E402
@@ -57,6 +58,8 @@ def main() -> int:
     ap.add_argument("--key", default=None)
     ap.add_argument("--remote", default="origin")
     ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--no-github-release", action="store_true",
+                    help="skip publishing the GitHub Release after pushing")
     ap.add_argument("--no-marketplace-pin", action="store_true",
                     help="skip moving loamhq/marketplace's reviewer Loam pin after pushing")
     a = ap.parse_args()
@@ -132,10 +135,23 @@ def main() -> int:
         sys.exit(f"The signed tag is made here but could not be pushed: "
                  f"{push.stderr.strip()}\nRun `git push {remote} refs/tags/{tag}`.")
     print(f"Release {tag} is signed and pushed.")
+    is_loam = loam_marketplace_pin.repo_slug(repo, remote) == loam_marketplace_pin.DEFAULT_LOAM_REPO
+    if (not a.no_github_release
+            and os.environ.get("LOAM_GITHUB_RELEASE") != "0"
+            and not loam_offline.offline()
+            and is_loam):
+        gh_rel = loam_github_release.publish_release(repo, tag, sha, say=print)
+        if gh_rel.get("state") == "failed":
+            print(f"WARNING: Release {tag} was signed and pushed, but publishing the GitHub Release failed: "
+                  f"{gh_rel.get('detail')}\n"
+                  f"Retry with: python3 lib/loam_github_release.py {tag}",
+                  file=sys.stderr)
+        else:
+            print(f"GitHub Release: {gh_rel.get('detail')}.")
     if (not a.no_marketplace_pin
             and os.environ.get("LOAM_MARKETPLACE_PIN_SYNC") != "0"
             and not loam_offline.offline()
-            and loam_marketplace_pin.repo_slug(repo, remote) == loam_marketplace_pin.DEFAULT_LOAM_REPO):
+            and is_loam):
         pin = loam_marketplace_pin.sync_pin(tag, sha, say=print)
         if pin.get("state") == "failed":
             print(f"ERROR: Release {tag} was signed and pushed, but moving the Market reviewer pin failed: "

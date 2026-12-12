@@ -4172,5 +4172,25 @@ listener for immediate notification in an open page.
   and recommendation-card examples and "comparisons / compact cards" framing across
   `loam-inline-visuals`, `loam-what-you-can-reach`, `loam-how-it-works`, and `docs/library/README.md`.
 
+## 2026-12-12 — GitHub Release published automatically with every Loam release
+
+- **`lib/loam_github_release.py` publishes Latest on `loamhq/loam` after every release tag push:**
+  Wired into both `lib/loam_worktree.py` (`land()`, outside the live lock right before
+  `_sync_marketplace_pin`) and `bin/sign-release` (right after pushing the signed tag).
+  Title is `Loam <version>`, body is `docs/releases/<version>.md` read verbatim at the
+  tagged commit (`git show <target>:docs/releases/<version>.md`), and `make_latest` is
+  `"true"` (string, per GitHub REST API). Tags remain the real release for `install.sh`
+  and `loam update`.
+- **Owner's GitHub user account only, idempotent, non-fatal:** Reuses the routed
+  `loam_github_app` user token with 401 refresh (`route()` + `user_token()`, same seam as
+  0.2.53 plugin releases), falling back to `gh auth token` (without `GITHUB_TOKEN`) when
+  run outside a Loam install. Refuses unless `GET /user` confirms `type == "User"` (never
+  a bot/app) and `GET /repos/.../git/ref/tags/<tag>` confirms the tag is already pushed on
+  GitHub. Skips cleanly when a Release already exists for the tag (including 422 race
+  recheck). Any failure logs loudly (and writes a `loam_attention` record on a landing)
+  without rolling back the tag or aborting the release; retry with
+  `python3 lib/loam_github_release.py <version>`.
+
+
 
 
