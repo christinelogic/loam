@@ -4172,5 +4172,25 @@ listener for immediate notification in an open page.
   and recommendation-card examples and "comparisons / compact cards" framing across
   `loam-inline-visuals`, `loam-what-you-can-reach`, `loam-how-it-works`, and `docs/library/README.md`.
 
+## 2026-12-12 — Accepted outside PR carry-over and GitHub `merged: true` semantics
+
+- **Rebasing locally and pushing `main` does NOT mark a GitHub PR merged:**
+  GitHub marks a PR `merged: true` only when (a) GitHub's own merge API
+  (`PUT /repos/<owner>/<repo>/pulls/<n>/merge` with `merge_method: "rebase"`,
+  `sha: <head_sha>`) performs the rebase, or (b) `main` receives a commit
+  whose parent graph contains the PR's exact `head_sha` (such as a `--no-ff`
+  merge commit). Both paths work even when `maintainer_can_modify` is false
+  (typical for Device Flow fork PRs) and keep the contributor as commit author
+  with exact `Signed-off-by:` and `Contributor-agreement: CLA-1.0` trailers.
+- **Narrow push-gate carve-out (`lib/loam_pr_accept.py`, `bin/loam-accept-pr`):**
+  `push_gate`, `settle_commits`, and `reauthor_landed` in `lib/loam_worktree.py`
+  take an optional `accepted` grant verified against
+  `<state>/accepted-contributions/<grant_id>.json` (cross-checked by
+  `grant_for_job` so an engineer job cannot forge a grant in its job dir).
+  `land()` skips `without_memory`/`only_memory` squashing when `accepted` is
+  set, `reauthor_landed()` never rewrites commits carrying an outside DCO+CLA
+  or active grant, and `loam.pushDeny` stays enforced on every commit.
+
+
 
 

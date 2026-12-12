@@ -158,3 +158,36 @@ their employer has permitted or waived under clause 4, and insufficient only if
 a company insists on a corporate-executed agreement before its employees may
 contribute (at which point a corporate CLA can be added without re-signing
 existing `CLA-1.0` commits because clause 4 already accommodates one).
+
+## Carrying over accepted outside pull requests
+
+Gated repositories (`loam.pushGate = true`) refuse commits whose author or
+committer differs from the install's resolved identity. To carry over an
+accepted outside pull request while keeping the contributor as commit author
+and ensuring GitHub marks the pull request as **merged** (so the contributor's
+Loam notifies them and dissolves their local commits on update):
+
+- `bin/loam-accept-pr` (`lib/loam_pr_accept.py`) verifies preconditions before
+  executing any contributed code: the pull request is open, non-draft, and
+  targets `main`; GitHub's `"Commit sign-off & CLA"` check run passed on the
+  exact head SHA; and every commit passes `lib/loam_pr_terms.check_commits`
+  locally against `main:CLA.md`.
+- Once verified, it mints a narrow, PR-bound acceptance grant under
+  `<state>/accepted-contributions/<grant_id>.json` (`0600`). The push-gate
+  carve-out in `lib/loam_worktree.py` (`push_gate`, `settle_commits`,
+  `reauthor_landed`) honors only commits whose exact author, commit count,
+  repository, and verified DCO + CLA trailers match an active grant — never
+  an unaccepted foreign author, and always with `loam.pushDeny` fully enforced.
+- Clean rebases run the full test suite on the rebased tree and land via
+  GitHub's `PUT /repos/<repo>/pulls/<n>/merge` (`merge_method: "rebase"`,
+  pinned to `head_sha`), verify `origin/main^{tree}` matches the tested tree,
+  and fast-forward local `main`.
+- Conflicts (or test failures after merging `main`) hand off to a threadless
+  engineer job carrying a wall-protected `accepted-contribution.json` marker
+  verified against `<state>/accepted-contributions/`. Resolving conflicts with
+  `git merge --no-ff <pr_head_sha>` keeps the contributor's original commits
+  intact under their authorship and makes GitHub automatically mark the pull
+  request **merged** when `main` is pushed, even when `maintainer_can_modify`
+  is false.
+- Non-maintainer installs never invoke `bin/loam-accept-pr` and see zero
+  change to ordinary landings or updates.

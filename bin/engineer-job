@@ -1238,9 +1238,14 @@ def land_job(project: eng.Project, job_id: str, record: dict, title: str,
         own = loam_commit_identity.pr_text(p["dir"], title or job_id)
         extra = {"title": own[0] if own else title or job_id,
                  "summary": own[1] if own else ""}
+    accepted_grant = None
+    if not lands_by_pr(project) and (p["dir"] / "accepted-contribution.json").is_file():
+        import loam_pr_accept  # noqa: PLC0415
+        accepted_grant = loam_pr_accept.grant_for_job(p["dir"])
     result = wt.land(project, record, message, keep_tree=keep_tree,
                      say=landing_say(p), release=release,
-                     cancelled=landing_cancel(p), **extra)
+                     cancelled=landing_cancel(p),
+                     accepted=accepted_grant, **extra)
     if project.platform and result.get("state") == "landed" and not result.get("notes_only"):
         import loam_units
         if loam_units.split_marker().exists():
@@ -2878,6 +2883,9 @@ def run_inner(project: eng.Project, job_id: str) -> int:
     # Non-Claude platform sessions receive the platform instructions and write boundaries
     # at launch.
     protect, platform_dirs = platform_walls(project, runtime, tree, workdir)
+    grant_marker = p["dir"] / "accepted-contribution.json"
+    if grant_marker.is_file():
+        protect = [*protect, grant_marker]
     if runtime == "claude":
         plugin_mcp = contributions.lane_mcp_file("engineer")
         if plugin_mcp:
@@ -2921,6 +2929,8 @@ def run_inner(project: eng.Project, job_id: str) -> int:
         if not project.platform:
             protect = [tree / name for name in agy_job.HARNESS
                        if (tree / name).exists() and not wt.tracked(tree, name)]
+            if grant_marker.is_file():
+                protect.append(grant_marker)
 
         def agy_argv(model: str | None, effort, text: str = prompt) -> list[str]:
             """The walled command line for one Antigravity attempt: the
@@ -2946,6 +2956,8 @@ def run_inner(project: eng.Project, job_id: str) -> int:
         if not project.platform:
             protect = [tree / name for name in opencode_job.HARNESS
                        if (tree / name).exists() and not wt.tracked(tree, name)]
+            if grant_marker.is_file():
+                protect.append(grant_marker)
         job_model, job_effort = opencode_job.resolve_model(job_model, job_effort)
         if choice.get("model") is None and job_model:
             choice["model"] = job_model

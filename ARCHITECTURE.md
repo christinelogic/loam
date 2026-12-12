@@ -214,15 +214,16 @@ rendering (never `innerHTML` for agent replies).
   browser.
 
 ### 9. Feedback and reports
-Entry points: `bin/loam-report`, `bin/report-relay`.
+Entry points: `bin/loam-report`, `bin/loam-accept-pr`, `bin/report-relay`.
 
 - `lib/loam_feedback.py`, `lib/loam_pr_contribution.py`, `lib/loam_pr_terms.py`,
-  `lib/loam_report_delivery.py`, `lib/loam_report_diagnostics.py`,
-  `lib/loam_report_relay.py` — privacy scrubbing, clean-branch upstream pull
-  request preparation/sign-off/contributor-agreement trailers/fork-push/dissolution,
-  shared DCO + CLA pull-request verification, bounded diagnostics,
-  saved previews, one-tap report and pull-request cards, nightly follow-up and
-  relay delivery.
+  `lib/loam_pr_accept.py`, `lib/loam_report_delivery.py`,
+  `lib/loam_report_diagnostics.py`, `lib/loam_report_relay.py` — privacy
+  scrubbing, clean-branch upstream pull request preparation/sign-off/
+  contributor-agreement trailers/fork-push/dissolution, shared DCO + CLA
+  pull-request verification, maintainer accepted-contribution carry-over and
+  narrow push-gate carve-out, bounded diagnostics, saved previews, one-tap
+  report and pull-request cards, nightly follow-up and relay delivery.
 
 ## How one message travels
 
