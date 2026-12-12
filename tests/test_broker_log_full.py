@@ -224,16 +224,20 @@ async def main() -> None:
     fresh = broker_mod.Session("probe", session.id)
     fresh.state = "running"
     fresh.seq = 2
-    await fresh.emit({"type": "broker.user_message", "text": "Why?"})
+    ev3 = {"type": "broker.user_message", "text": "Why?"}
+    await fresh.emit(ev3)
     check("the first write after a start begins a fresh line",
           log_lines(fresh)[1:], ['{"type": "stream_event", "ev',
                                  json.dumps({"type": "broker.user_message",
-                                             "text": "Why?", "seq": 3}), ""])
+                                             "text": "Why?", "seq": 3,
+                                             "ts": ev3["ts"]}), ""])
     check("...so the message replays",
           [e.get("text") for e in fresh.replay(0)], [None, "Why?"])
-    await fresh.emit({"type": "system"})
+    ev4 = {"type": "system"}
+    await fresh.emit(ev4)
     check("a clean log gains no blank lines",
-          log_lines(fresh)[-2:], [json.dumps({"type": "system", "seq": 4}), ""])
+          log_lines(fresh)[-2:], [json.dumps({"type": "system", "seq": 4,
+                                              "ts": ev4["ts"]}), ""])
 
     # -- a record that cannot be saved -------------------------------------
     session = broker_mod.Session("probe")

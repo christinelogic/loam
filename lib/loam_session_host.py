@@ -416,15 +416,16 @@ class SessionHost:
             existing = self.sessions[session_id]
             if existing.agent != agent or (requested and requested != existing.provider):
                 raise BrokerError(409, "session belongs to another agent or provider")
-            if existing.state == "running" and not existing._stop_requested:
+            if (existing.state == "running" and not existing._stop_requested
+                    and (existing.proc is None or existing.proc.returncode is None)):
                 thread_mismatch = bool(clean_tid and existing.loam_thread_id != clean_tid)
-                if thread_mismatch and existing.provider == "antigravity":
-                    # Antigravity spawns a fresh process per turn, so updating
-                    # the binding takes effect on the very next turn.
+                if thread_mismatch and existing.provider == "antigravity" and not existing.is_live():
+                    # No resident process yet; updating the binding takes effect
+                    # when the process launches.
                     existing.loam_thread_id = clean_tid
                     existing.save()
                     thread_mismatch = False
-                images_mismatch = (existing.provider in ("claude-code", "codex")
+                images_mismatch = (existing.provider in ("claude-code", "codex", "antigravity")
                                    and existing.images_tool != existing.has_images_tool())
                 if existing.busy() or (not images_mismatch and not thread_mismatch):
                     if clean_tid and existing.loam_thread_id != clean_tid:
@@ -439,11 +440,15 @@ class SessionHost:
                     return existing
                 retire = existing
                 resume = True
-            elif (existing._stopping_event is not None
-                  and not existing._stopping_event.is_set()):
-                # A stop (for room/idle/pressure) is shutting down the old
-                # process right now. Wait for it to exit before resuming so we
-                # never hand out a dying CLI or race it on its session file.
+            elif ((existing._stopping_event is not None
+                   and not existing._stopping_event.is_set())
+                  or (existing.state == "running"
+                      and existing.proc is not None
+                      and existing.proc.returncode is not None)):
+                # A stop (for room/idle/pressure) or an unexpected exit is
+                # shutting down the old process right now. Wait for it to exit
+                # before resuming so we never hand out a dying CLI or race it
+                # on its session file.
                 retire = existing
                 resume = True
         sid = session_id or str(uuid.uuid4())

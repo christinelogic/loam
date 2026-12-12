@@ -89,7 +89,7 @@ async def main() -> None:
     check("it is numbered like any event", event["seq"], 1)
     check("nothing is nested under a payload key",
           sorted(event), ["behavior", "kind", "message", "request_id", "seq",
-                          "session_id", "tool_name", "type"])
+                          "session_id", "tool_name", "ts", "type"])
     check("a tool call's card is an approval", event["kind"], "approval")
     check("the request is no longer pending", session.pending, {})
     check("the record agrees", session.meta()["pending_permissions"], [])

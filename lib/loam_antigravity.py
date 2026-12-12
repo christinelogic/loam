@@ -1,6 +1,8 @@
-"""Run one headless agy process per turn and resume with the conversation ID reported
-by the CLI. Translate init, step_update and result events into the broker stream.
-Render workspace instructions in the format this provider loads.
+"""Drive Antigravity headless sessions — persistent ``--input-format stream-json``
+processes for interactive chat sessions and one-shot ``--print`` turns for wakes
+and jobs — resuming with the conversation ID reported by the CLI. Translate
+init, step_update and result events into the broker stream. Render workspace
+instructions in the format this provider loads.
 """
 
 from __future__ import annotations
@@ -82,6 +84,9 @@ PROVIDER_LINE = ("You are running on Antigravity through Loam's broker: the "
 # A prompt longer than this goes in a file the turn is told to read: one
 # argv string is capped at 128 KiB by the kernel (MAX_ARG_STRLEN).
 ARG_MAX_CHARS = 100_000
+# Over ``--input-format stream-json`` stdin, prompts bypass MAX_ARG_STRLEN;
+# only spill exceptionally large messages to disk.
+STREAM_MAX_CHARS = 512_000
 PROMPTS_DIR = cfg.STATE_DIR / "antigravity" / "prompts"
 
 # Keep video tool input under the inline media budget, including room for
@@ -1069,10 +1074,36 @@ def argv(prompt: str, conversation: str | None, model: str | None,
     return out
 
 
-def prompt_arg(session_id: str, text: str) -> str:
-    """``text``, or a pointer to a file holding it when it is too long for
-    one argv string."""
-    if len(text) <= ARG_MAX_CHARS:
+def stream_argv(conversation: str | None, model: str | None,
+                effort: str | None,
+                extra_dirs: Iterable[Path] = ()) -> list[str]:
+    """Build a persistent headless session that reads NDJSON user turns on
+    stdin and emits stream-json events on stdout. Reuses the warm process,
+    authenticated backend session, and MCP servers across turns."""
+    model, effort = resolve_variant(model, effort)
+    out = [AGY, "--input-format", "stream-json",
+           "--output-format", "stream-json",
+           "--dangerously-skip-permissions"]
+    if conversation:
+        out += ["--conversation", conversation]
+    if model:
+        out += ["--model", model]
+    if effort and not carries_level(model):
+        out += ["--effort", effort]
+    for d in extra_dirs:
+        out += ["--add-dir", str(d)]
+    return out
+
+
+def user_input_message(text: str) -> dict:
+    """One NDJSON stdin turn message for ``--input-format stream-json``."""
+    return {"event": "user", "message": {"content": text}}
+
+
+def prompt_arg(session_id: str, text: str, *,
+               max_chars: int = ARG_MAX_CHARS) -> str:
+    """``text``, or a pointer to a file holding it when it exceeds ``max_chars``."""
+    if len(text) <= max_chars:
         return text
     PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
     path = PROMPTS_DIR / f"{session_id}-{int(time.time() * 1000)}.md"
@@ -1087,7 +1118,7 @@ EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 # -- the translation -------------------------------------------------------
 
 TEXT_STEPS = ("agent_response",)
-SILENT_STEPS = ("user_input", "checkpoint")
+SILENT_STEPS = ("user_input", "checkpoint", "system_message")
 
 # Antigravity 1.5.12 builds its print-mode ``result`` summary across the whole
 # conversation trajectory from step 0 rather than only the current turn:
@@ -1148,12 +1179,20 @@ def _tool_output(step: dict) -> str:
             value = info.get(key)
             if isinstance(value, str) and value:
                 return value
+            if key == "error" and isinstance(value, dict):
+                msg = value.get("message")
+                if isinstance(msg, str) and msg:
+                    kind = value.get("type")
+                    return f"{kind}: {msg}" if isinstance(kind, str) and kind else msg
     return ""
 
 
 class Translator:
-    """One turn's translation state. ``feed(event)`` answers the broker
-    events (without ``seq``) one ``agy`` stream-json line becomes."""
+    """Translation state for one Antigravity session or turn. ``feed(event)``
+    answers the broker events (without ``seq``) one ``agy`` stream-json line
+    becomes. Call ``begin_turn()`` between turns on a persistent stream-json
+    process to reset per-turn state while keeping ``model`` and
+    ``conversation_id``."""
 
     def __init__(self, session_id: str, *, started_at: float | None = None) -> None:
         self.session_id = session_id
@@ -1164,6 +1203,18 @@ class Translator:
         self._streamed_text: set = set()  # root step_indexes with open stream_event
         self._closed_text: set = set()    # step_indexes already flushed as assistant text
         self._tools: set = set()        # step indexes whose call was drawn
+        self._round_id: dict = {}       # parent_tool_use_id -> current round message id
+        self._started_at = started_at
+        self.done = False
+
+    def begin_turn(self, *, started_at: float | None = None) -> None:
+        """Reset per-turn translation state for the next turn on a warm process."""
+        self._text.clear()
+        self._text_parent.clear()
+        self._streamed_text.clear()
+        self._closed_text.clear()
+        self._tools.clear()
+        self._round_id.clear()
         self._started_at = started_at
         self.done = False
 
@@ -1186,6 +1237,9 @@ class Translator:
         if kind == "init":
             init = obj.get("init") if isinstance(obj.get("init"), dict) else {}
             self.model = init.get("model") or self.model
+            self.conversation_id = (obj.get("conversation_id")
+                                    or init.get("conversation_id")
+                                    or self.conversation_id)
             return [self._base("system", subtype="init", provider="antigravity",
                                model=self.model,
                                permission_mode=init.get("permission_mode"),
@@ -1253,6 +1307,10 @@ class Translator:
         if stype in TEXT_STEPS:
             if index in self._closed_text:
                 return []
+            # Each agent_response opens a model round; any batched tool steps
+            # emitted before the next agent_response share this message id so
+            # session logs distinguish model rounds from individual tool calls.
+            self._round_id[parent] = f"agy-{index}"
             out = []
             if parent is None:
                 out.extend(self._flush_open_root_text(exclude=index))
@@ -1286,6 +1344,7 @@ class Translator:
         # Everything else with a name is a tool step.
         name = step.get("tool_name") or stype or "tool"
         call_id = f"agy-{index}"
+        msg_id = self._round_id.get(parent) or call_id
         out = []
         if parent is None:
             out.extend(self._flush_open_root_text(exclude=index))
@@ -1293,7 +1352,7 @@ class Translator:
             self._tools.add(index)
             out.append(self._base(
                 "assistant", parent_tool_use_id=parent,
-                message={"id": call_id, "role": "assistant", "model": self.model,
+                message={"id": msg_id, "role": "assistant", "model": self.model,
                          "content": [{"type": "tool_use", "id": call_id,
                                       "name": name, "input": _tool_input(step)}]}))
         if state == "DONE":

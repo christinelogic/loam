@@ -202,28 +202,52 @@ def main() -> int:
         captured: list[tuple[str, dict]] = []
 
         class _FakeProc:
-            def __init__(self):
+            def __init__(self, *, agy_stream: bool = False):
                 self.pid = 424242
                 self.returncode = None
-                self.stdin = SimpleNamespace(write=lambda _b: None, drain=self._noop)
-                self.stdout = SimpleNamespace(readline=self._eof)
+                self._closed = asyncio.Event()
+                self._lines = (
+                    [(json.dumps({"event": "init", "init": {
+                        "conversation_id": "conv-fake", "model": "gemini-x", "tools": [],
+                    }}) + "\n").encode("utf-8")]
+                    if agy_stream else []
+                )
+                self._agy_stream = agy_stream
+                self.stdin = SimpleNamespace(
+                    write=lambda _b: None, drain=self._noop, close=self._close)
+                self.stdout = SimpleNamespace(readline=self._readline)
                 self.stderr = SimpleNamespace(readline=self._eof)
+
+            def _close(self):
+                self.returncode = 0
+                self._closed.set()
 
             async def _noop(self):
                 return None
+
+            async def _readline(self):
+                if self._lines:
+                    return self._lines.pop(0)
+                if self._agy_stream:
+                    await self._closed.wait()
+                return b""
 
             async def _eof(self):
                 return b""
 
             def terminate(self):
                 self.returncode = 0
+                self._closed.set()
 
             def kill(self):
                 self.returncode = -9
+                self._closed.set()
 
             async def wait(self):
-                self.returncode = 0
-                return 0
+                if self.returncode is None:
+                    self.returncode = 0
+                self._closed.set()
+                return self.returncode
 
         orig_exec = asyncio.create_subprocess_exec
         orig_agy_login = psess.agy.login_state
@@ -235,7 +259,7 @@ def main() -> int:
 
         async def fake_exec(*args, **kwargs):
             captured.append((str(args[0]), dict(kwargs.get("env") or {})))
-            return _FakeProc()
+            return _FakeProc(agy_stream="--input-format" in args)
 
         psess.agy.login_state = lambda: {"connected": True, "reason": None, "models": []}
         psess.opencode.login_state = lambda: {"connected": True, "reason": None}
@@ -287,10 +311,6 @@ def main() -> int:
                 captured.clear()
                 tid = f"t-{engine}-1"
                 sess = await host.start_session(who, provider=engine, loam_thread_id=tid)
-                if engine == "antigravity":
-                    # Antigravity spawns per turn in send_message
-                    await sess.send_message("hello")
-                    await asyncio.sleep(0.05)
                 check(f"{engine}: spawns with LOAM_THREAD_ID={tid}, LOAM_AGENT={who}, LOAM_SESSION_ID",
                       len(captured) >= 1
                       and captured[-1][1].get("LOAM_THREAD_ID") == tid
@@ -304,11 +324,6 @@ def main() -> int:
                 tid2 = f"t-{engine}-2"
                 sess._turn_active = False
                 sess2 = await host.start_session(who, sess.id, resume=True, provider=engine, loam_thread_id=tid2)
-                if engine == "antigravity":
-                    sess2._turn_active = False
-                    sess2.proc = None
-                    await sess2.send_message("second turn")
-                    await asyncio.sleep(0.05)
                 check(f"{engine}: rebinding session to {tid2} delivers updated LOAM_THREAD_ID (never stale)",
                       len(captured) >= 1
                       and captured[-1][1].get("LOAM_THREAD_ID") == tid2,

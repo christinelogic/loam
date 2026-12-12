@@ -5180,8 +5180,10 @@ the broker), so `turn/start` is accepted at once; a subagent that ends
 while that answer is being generated has its report handed to that turn by
 Codex (`CodexSession._wake` does not wake a root mid-turn), so it is folded
 into that answer rather than a reply of its own; one that ends after it
-wakes the root as its own reply. **Antigravity** runs one process per turn
-and states no background tasks, so a member on it is never parked; were one
+wakes the root as its own reply. **Antigravity** keeps one warm
+`--input-format stream-json` process per active session (resuming its
+conversation ID across idle unloads and restarts) and states no background
+tasks, so a member on it is never parked; were one
 to be, the message stays queued and the member reads `note: "will answer
 when its background task returns"` until it does, never silence. Members
 carry `queued` (turns waiting behind theirs) and `note` (null, or that
@@ -5226,8 +5228,9 @@ reply"). Three changes, in `lib/loam_thread_engine.py`:
   (probed mid-command and after the last agent message); refused when that
   turn is no longer the active one, so a steer racing the end becomes a
   queued message, never a lost one, and `broker.user_message` (`steered:
-  true`) is logged only once Codex accepted. **Antigravity** cannot (one
-  process per turn): queued, `note` "will answer when this turn ends".
+  true`) is logged only once Codex accepted. **Antigravity** cannot steer
+  mid-turn (`--input-format stream-json` queues stdin until the running turn
+  finishes): queued, `note` "will answer when this turn ends".
   Nothing is cancelled: a steer lands at a boundary the harness chooses,
   after the step that is running. A tool that blocks for a long time (an
   engineer `brief` called in the foreground on Claude Code) holds the

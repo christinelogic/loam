@@ -4199,6 +4199,7 @@ listener for immediate notification in an open page.
   without rolling back the tag or aborting the release; retry with
   `python3 lib/loam_github_release.py <version>`.
 
+## 2026-12-12 — Resident warm Antigravity sessions, per-event journal timestamps, and upstream tool serialization
 
 ## 2026-12-12 — Accepted outside PR carry-over and GitHub `merged: true` semantics
 
@@ -4222,3 +4223,36 @@ listener for immediate notification in an open page.
 
 
 
+- **`AntigravitySession` now keeps one warm `--input-format stream-json --output-format stream-json` process per active session:**
+  Replaces per-turn `agy --print` spawning, eliminating the 3–4.5 s cold startup (auth +
+  sequential `loadCodeAssist`/`fetchAvailableModels`/`FetchConfig` RPCs + MCP spawns) and
+  300–500 ms post-`result` teardown wait on every warm follow-up turn. Warm dispatch takes
+  ~10–120 ms; warm idle memory with 4 core MCPs is ~229 MB PSS / ~341 MB RSS (fitting
+  2 GB VPS admission and 90 s idle reap; ~314 MB PSS with 19 MCPs). `.agents/rules/` edits
+  between turns are picked up automatically by `agy` without restart.
+- **Persistent `agy` protocol quirks (measured on 1.5.12 and 1.5.30):**
+  - Startup emits `init` (with `conversation_id`) immediately before stdin input; cache it
+    and emit `system/init` via `Session._handle` only when `send_message()` starts a turn
+    (otherwise `Session._handle` marks an idle session `working`).
+  - Slash commands like `/model` are refused in `--input-format stream-json` (exit 2), so
+    `set_choices()` flags `_proc_needs_restart` to recycle the process with `--conversation`
+    and the new `--model`/`--effort` on the next turn. Writing to stdin mid-turn queues for
+    the next turn rather than steering (`STEERS = False`). Closing stdin while idle exits 0
+    cleanly in ~0.3–0.5 s.
+  - Resumed conversations emit `step_type: "system_message"` ("All your subagents and
+    background tasks have been stopped due to server restart"); `"system_message"` is now in
+    `SILENT_STEPS` so it never creates a spurious `tool_use`.
+- **Gemini batches tool calls in one model round, but `agy` executes them serially upstream:**
+  Live `transcript.jsonl` logs show Gemini batches 2–12 tool calls into one `PLANNER_RESPONSE`
+  (~44% of tool rounds), while `agy`'s trajectory executor runs batched `search_web`
+  (`v1internal:generateContent`), `run_command`, and MCP calls one after another on a single
+  goroutine (verified unchanged in `agy` 1.5.30). `Translator` now groups batched tool steps
+  under their `agent_response` round's `message.id` (`agy-<planner_idx>`) while keeping unique
+  `tool_use.id` (`agy-<step_idx>`), so session logs and `loam_session.round_trips()` reflect
+  true model rounds. Native in-call Google Search grounding is not exposed via `agy` CLI flags
+  or `settings.json`.
+- **Per-event millisecond `ts` and `process_start` fix across all providers:**
+  `Session.emit()` now stamps millisecond UTC ISO `ts` (`loam_broker.now_iso_ms()`) on every
+  journal event while keeping `last_event_at` at whole-second UTC ISO for `strptime` callers.
+  `Session._handle()` tracks `_process_turns` so non-cost providers (Codex, Antigravity)
+  report `process_start: false` on warm turns instead of staying `true` forever.

@@ -105,8 +105,13 @@ class RealSessionBroker:
                             model: str | None = None, effort: str | None = None) -> ps.Session:
         if sid and sid in self.sessions:
             existing = self.sessions[sid]
-            if existing.state == "running" and not existing._stop_requested:
+            if existing.is_live():
                 return existing
+            if existing.stdout_task is not None and not existing.stdout_task.done():
+                try:
+                    await asyncio.wait_for(existing.stdout_task, timeout=2.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    pass
         cls = ps.session_class(provider)
         sess = cls(agent, session_id=sid, model=model, effort=effort)
         await sess.start(resume=resume)
@@ -138,60 +143,70 @@ AGY_LOG = TMP / "agy-calls.jsonl"
 FAKE_AGY = write_executable(
     TMP / "fake-agy",
     f"""#!{sys.executable}
-import json, sys, time
+import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt = ""
 conv = None
 for i, a in enumerate(args):
-    if a.startswith("--print="):
-        prompt = a[len("--print="):]
-    elif a == "--conversation" and i + 1 < len(args):
+    if a == "--conversation" and i + 1 < len(args):
         conv = args[i + 1]
 
 log = Path({str(AGY_LOG)!r})
-calls = []
-if log.exists():
-    calls = [json.loads(ln) for ln in log.read_text().splitlines() if ln.strip()]
-calls.append({{"prompt": prompt, "conversation": conv}})
-log.write_text("\\n".join(json.dumps(c) for c in calls) + "\\n")
+def record(entry):
+    calls = []
+    if log.exists():
+        calls = [json.loads(ln) for ln in log.read_text().splitlines() if ln.strip()]
+    calls.append(entry)
+    log.write_text("\\n".join(json.dumps(c) for c in calls) + "\\n")
 
 def emit(obj):
     print(json.dumps(obj), flush=True)
 
-emit({{"event": "init", "init": {{"model": "gemini-4-neon-high", "permission_mode": "always-proceed", "tools": []}}}})
+active_conv = conv or "conv-b2b"
+emit({{"event": "init", "init": {{
+    "conversation_id": active_conv,
+    "model": "gemini-4-neon-high",
+    "permission_mode": "always-proceed",
+    "tools": [],
+}}}})
 
-if "job-b2b-1" in prompt:
-    text = "NO_REPLY"
-    sleep_after = 0.25
-elif "job-b2b-ws" in prompt:
-    text = " \\n"
-    sleep_after = 0.20
-elif "job-b2b-hang" in prompt:
-    text = "NO_REPLY"
-    sleep_after = 10.0
-elif "job-b2b-2" in prompt:
-    text = f"Second receipt handled (conv={{conv}})."
-    sleep_after = 0.05
-else:
-    text = f"Follow-up answered (conv={{conv}})."
-    sleep_after = 0.05
+step = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    prompt = str((msg.get("message") or {{}}).get("content") or "")
+    record({{"pid": os.getpid(), "prompt": prompt, "conversation": conv}})
+    step += 1
+    exit_after = False
+    if "job-b2b-1" in prompt:
+        text = "NO_REPLY"
+    elif "job-b2b-ws" in prompt:
+        text = " \\n"
+    elif "job-b2b-drop" in prompt:
+        text = "NO_REPLY"
+        exit_after = True
+    elif "job-b2b-2" in prompt:
+        text = f"Second receipt handled (conv={{active_conv}})."
+    else:
+        text = f"Follow-up answered (conv={{active_conv}})."
 
-emit({{"event": "step_update", "step_update": {{
-    "conversation_id": "conv-b2b", "step_index": 1, "step_type": "agent_response",
-    "state": "ACTIVE", "text_delta": text,
-}}}})
-emit({{"event": "step_update", "step_update": {{
-    "conversation_id": "conv-b2b", "step_index": 1, "step_type": "agent_response",
-    "state": "DONE", "text_delta": "",
-}}}})
-emit({{"event": "result", "result": {{
-    "conversation_id": "conv-b2b", "status": "SUCCESS", "response": text,
-    "duration_seconds": 0.1, "num_turns": 1, "usage": {{"input_tokens": 10, "output_tokens": 2}},
-}}}})
-# Stay alive after printing result, reproducing the real agy teardown window.
-time.sleep(sleep_after)
+    emit({{"event": "step_update", "step_update": {{
+        "conversation_id": active_conv, "step_index": step, "step_type": "agent_response",
+        "state": "ACTIVE", "text_delta": text,
+    }}}})
+    emit({{"event": "step_update", "step_update": {{
+        "conversation_id": active_conv, "step_index": step, "step_type": "agent_response",
+        "state": "DONE", "text_delta": "",
+    }}}})
+    emit({{"event": "result", "result": {{
+        "conversation_id": active_conv, "status": "SUCCESS", "response": text,
+        "duration_seconds": 0.1, "num_turns": 1, "usage": {{"input_tokens": 10, "output_tokens": 2}},
+    }}}})
+    if exit_after:
+        sys.exit(0)
 """,
 )
 
@@ -430,15 +445,18 @@ async def test_antigravity_back_to_back() -> None:
         check("antigravity: owner follow-up after whitespace silent turn answered cleanly",
               msgs2[-1]["text"], "Follow-up answered (conv=conv-b2b).")
 
-        # 1c. Stuck process after printing result is reaped after TURN_EXIT_GRACE_S and next turn succeeds
-        eng.schedule(engine_mod.Turn(tid, "ada", 0, "job:job-b2b-hang", note="[Loam: job-b2b-hang finished.]"))
-        eng.schedule(engine_mod.Turn(tid, "ada", 0, "job:job-b2b-2", note="[Loam: job-b2b-2 after hang.]"))
+        # 1c. Warm process exiting unexpectedly after emitting result recovers cleanly on next queued turn
+        eng.schedule(engine_mod.Turn(tid, "ada", 0, "job:job-b2b-drop", note="[Loam: job-b2b-drop finished.]"))
+        eng.schedule(engine_mod.Turn(tid, "ada", 0, "job:job-b2b-2", note="[Loam: job-b2b-2 after drop.]"))
         await wait_idle(eng, tid, "ada")
 
         _, msgs3, _ = threads.read(tid)
-        check("antigravity: lingering process after result is terminated cleanly with zero marks",
-              eng.marks_for(tid), [])
-        check("antigravity: turn queued behind lingering process still succeeds",
+        calls = [json.loads(ln) for ln in AGY_LOG.read_text().splitlines() if ln.strip()]
+        check("antigravity: first 5 turns reused one warm process PID",
+              len({c["pid"] for c in calls[:5]}), 1)
+        check("antigravity: unexpected exit after result recovers with resumed conversation and zero marks",
+              (eng.marks_for(tid), calls[5]["conversation"]), ([], "conv-b2b"))
+        check("antigravity: turn queued behind dropped process still succeeds",
               msgs3[-1]["text"], "Second receipt handled (conv=conv-b2b).")
         check("antigravity: all 6 back-to-back turns reused the exact same session",
               len(broker.sessions), 1)

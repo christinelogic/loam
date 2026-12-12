@@ -94,7 +94,7 @@ async def main() -> None:
     check("session_id is on it", event["session_id"], session.id)
     check("it is numbered like any event", event["seq"], 1)
     check("nothing is nested under a payload key",
-          sorted(event), ["seq", "session_id", "text", "type"])
+          sorted(event), ["seq", "session_id", "text", "ts", "type"])
     # The route answers with this number, and it is the event's own rather
     # than the session's counter read afterwards -- which is what lets a
     # sender recognise its own line when the event comes round on its stream.
