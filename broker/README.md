@@ -3086,6 +3086,7 @@ journal and the thread state's `reply-images-v2.json` record the result.
   nothing at all. An extension this interface does not carry is **`415`** and
   nothing is written. The list is `ATTACHMENT_TYPES` in `lib/loam_broker.py`
   and is answered by `GET /v1/limits`: images (png, jpg, jpeg, gif, webp),
+  video (mp4, mov, webm), audio (ogg, oga, opus, mp3, m4a, aac, wav, flac),
   documents (pdf, docx, xlsx, pptx, odt, epub, rtf) and the text and code a
   persona is asked to read (txt, md, csv, tsv, json, yaml, toml, html, xml,
   css, sql, diff, py, js, ts, sh, c, cpp, rs, go, rb, java, kt, swift, php

@@ -287,7 +287,7 @@ export function viewOf(row) {
   if (ext === 'html' || ext === 'htm' || type === 'text/html') return 'html'
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif'].includes(ext)) return 'image'
   if (ext === 'pdf') return 'pdf'
-  if (['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac', 'opus', 'weba'].includes(ext) || type.startsWith('audio/')) return 'audio'
+  if (['mp3', 'wav', 'ogg', 'oga', 'm4a', 'flac', 'aac', 'opus', 'weba'].includes(ext) || type.startsWith('audio/')) return 'audio'
   if (['mp4', 'webm', 'mov', 'm4v', 'ogv'].includes(ext) || type.startsWith('video/')) return 'video'
   if (capsOf(row).write) return 'text'
   if (type.startsWith('text/') || /json|yaml|toml|xml/.test(type)) return 'text'
