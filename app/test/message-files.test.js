@@ -62,3 +62,19 @@ test('a thread read again keeps a message’s pictures: same message, same files
   morph(host, messageFiles(changed, 't:m2'))
   assert.equal(all(host, 'message-image')[0].firstChild, replacement)
 })
+
+test('audio attachments render as file chips and never as broken images', () => {
+  installDom()
+  const host = h('div')
+  const files = [
+    { path: '/vault/98_ATTACHMENTS/telegram/2026-12-12/voice.ogg', name: 'voice.ogg', size: 14200, type: 'audio/ogg' },
+    { path: '/vault/98_ATTACHMENTS/loam-ui/2026-12-12/memo.m4a', name: 'memo.m4a', size: 8192, type: 'audio/mp4' },
+  ]
+  morph(host, messageFiles(files))
+  const chips = all(host, 'attachment-chip')
+  assert.equal(chips.length, 2)
+  assert.equal(all(host, 'message-image').length, 0)
+  assert.equal(all(host, 'message-video').length, 0)
+  assert.deepEqual(all(host, 'chip-name').map(n => n.textContent), ['voice.ogg', 'memo.m4a'])
+  assert.deepEqual(all(host, 'chip-size').map(n => n.textContent), ['14 KB', '8 KB'])
+})

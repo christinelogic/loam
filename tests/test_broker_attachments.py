@@ -228,13 +228,13 @@ async def main() -> None:
 
     # -- 1. the cap and the allow-list -------------------------------------
 
-    status, body = await request(server, "GET", "/v1/limits")
-    check("GET /v1/limits states the cap", (status, body["attachment_max_bytes"]),
+    status, limits_body = await request(server, "GET", "/v1/limits")
+    check("GET /v1/limits states the cap", (status, limits_body["attachment_max_bytes"]),
           (200, cfg.ATTACHMENT_MAX_BYTES))
     check("GET /v1/limits advertises the separate video cap",
-          body["video_attachment_max_bytes"], cfg.VIDEO_ATTACHMENT_MAX_BYTES)
+          limits_body["video_attachment_max_bytes"], cfg.VIDEO_ATTACHMENT_MAX_BYTES)
     check("...and the image the API will take inline",
-          body["inline_image_max_bytes"], cfg.INLINE_IMAGE_MAX_BYTES)
+          limits_body["inline_image_max_bytes"], cfg.INLINE_IMAGE_MAX_BYTES)
 
     ctype, big = multipart([("file", "huge.png", "image/png",
                              b"x" * (cfg.ATTACHMENT_MAX_BYTES + 9 * 1024))])
@@ -278,6 +278,45 @@ async def main() -> None:
         status, out = await route(server, "POST", upload, raw=body_bytes, content_type=ctype)
         check("video type comes from the stored extension: " + ext,
               (status, out["attachments"][0]["type"]), (201, mime))
+
+    audio_formats = (
+        ("ogg", "audio/ogg", b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00voice-note"),
+        ("oga", "audio/ogg", b"OggS\x00\x02audio"),
+        ("opus", "audio/ogg", b"OggS\x00\x02OpusHead"),
+        ("mp3", "audio/mpeg", b"ID3\x03\x00mp3"),
+        ("m4a", "audio/mp4", b"\x00\x00\x00\x18ftypM4A "),
+        ("aac", "audio/aac", b"\xff\xf1\x50\x80aac"),
+        ("wav", "audio/wav", b"RIFF\x24\x00\x00\x00WAVE"),
+        ("flac", "audio/flac", b"fLaC\x00\x00\x00\x22"),
+    )
+    stored_audio = {}
+    for ext, mime, sample in audio_formats:
+        ctype, body_bytes = multipart([("file", "voice." + ext, "application/octet-stream", sample)])
+        status, out = await route(server, "POST", upload, raw=body_bytes, content_type=ctype)
+        item = out["attachments"][0] if status == 201 else {}
+        check("audio attachment accepted and typed from extension: " + ext,
+              (status, item.get("type"), item.get("size")), (201, mime, len(sample)))
+        check("audio bytes preserved on disk: " + ext,
+              Path(item["path"]).read_bytes() if item.get("path") else None, sample)
+        stored_audio[ext] = item
+
+    check("GET /v1/limits advertises audio extensions and MIME types",
+          ("ogg" in limits_body["attachment_extensions"]
+           and "m4a" in limits_body["attachment_extensions"]
+           and "audio/ogg" in limits_body["attachment_types"]
+           and "audio/mp4" in limits_body["attachment_types"]),
+          True)
+
+    ctype, body_bytes = multipart([("file", "mystery.zzq", "application/octet-stream", b"nope")])
+    status, _ = await route(server, "POST", upload, raw=body_bytes, content_type=ctype)
+    check("a made-up extension is still refused", status, 415)
+    check("...and writes nothing for the made-up extension",
+          (day_dir / "mystery.zzq").exists(), False)
+
+    ctype, body_bytes = multipart([("file", "too-big.ogg", "audio/ogg",
+                                    b"O" * (cfg.ATTACHMENT_MAX_BYTES + 1))])
+    status, _ = await route(server, "POST", upload, raw=body_bytes, content_type=ctype)
+    check("audio over the attachment cap is refused too", status, 413)
 
     await stream_video(server, upload, day_dir)
 
@@ -383,6 +422,83 @@ async def main() -> None:
     status, body = await route(server, "POST", f"/v1/threads/{thread}/messages",
                                payload={"text": "hi", "attachments": "one"})
     check("`attachments` must be a list", status, 400)
+
+    # -- 7. audio attachment handling across all four provider lanes ----------
+
+    ogg_carried = [server._attachment(stored_audio["ogg"]["path"])]
+    check("audio attachment passes _attachment validation with audio/ogg",
+          (ogg_carried[0]["name"], ogg_carried[0]["type"]),
+          ("voice.ogg", "audio/ogg"))
+
+    # Claude Code: text block naming path/type/size, no base64 image block.
+    await session.send_message("", ogg_carried)
+    claude_sent = session.proc.stdin.lines[-1]["message"]["content"]
+    check("Claude sends audio as a single text block (not an image block)",
+          [b["type"] for b in claude_sent], ["text"])
+    check("Claude names the stored audio path and audio/ogg type",
+          f"- {stored_audio['ogg']['path']} (audio/ogg," in claude_sent[0]["text"],
+          True)
+
+    # Codex: turn/start carries only the text input block, no localImage.
+    codex_sess = broker.adopt(broker_mod.CodexSession("probe"))
+    codex_sess.state = "running"
+    codex_sess.proc = FakeProc()
+    codex_sess.thread_id = "codex-thread-audio"
+    codex_calls = []
+
+    async def fake_codex_request(method, params):
+        codex_calls.append((method, params))
+        return {"turn": {"id": "turn-1"}}
+
+    codex_sess.request = fake_codex_request
+    await codex_sess.send_message("", ogg_carried)
+    codex_input = codex_calls[-1][1]["input"]
+    check("Codex sends audio as a single text input (no localImage)",
+          [b["type"] for b in codex_input], ["text"])
+    check("Codex names the stored audio path and audio/ogg type",
+          f"- {stored_audio['ogg']['path']} (audio/ogg," in codex_input[0]["text"],
+          True)
+
+    # OpenCode: _build_prompt_payload returns text with path and empty files[].
+    oc_sess = broker.adopt(broker_mod.OpenCodeSession("probe"))
+    oc_text, oc_files = await oc_sess._build_prompt_payload("", ogg_carried)
+    check("OpenCode sends audio with empty inline files list", oc_files, [])
+    check("OpenCode names the stored audio path and audio/ogg type",
+          f"- {stored_audio['ogg']['path']} (audio/ogg," in oc_text, True)
+
+    # Antigravity: passes stored path in prompt text and skips video preview.
+    agy_sess = broker.adopt(broker_mod.AntigravitySession("probe"))
+    agy_sess.state = "running"
+    import loam_provider_session as ps
+    orig_exec = asyncio.create_subprocess_exec
+    orig_write_inst = ps.agy.write_instructions
+    orig_video_preview = ps.agy.video_preview
+    agy_argv = []
+    preview_called = False
+
+    def spy_video_preview(*args, **kwargs):
+        nonlocal preview_called
+        preview_called = True
+        return False
+
+    async def fake_agy_exec(*args, **kwargs):
+        agy_argv.extend(args)
+        raise OSError("stubbed agy spawn")
+
+    ps.agy.write_instructions = lambda workspace: None
+    ps.agy.video_preview = spy_video_preview
+    asyncio.create_subprocess_exec = fake_agy_exec
+    try:
+        await agy_sess.send_message("", ogg_carried)
+    finally:
+        asyncio.create_subprocess_exec = orig_exec
+        ps.agy.write_instructions = orig_write_inst
+        ps.agy.video_preview = orig_video_preview
+    agy_prompt_text = " ".join(str(a) for a in agy_argv)
+    check("Antigravity skips video_preview for audio attachments", preview_called, False)
+    check("Antigravity passes the stored audio path and audio/ogg type in the prompt",
+          f"- {stored_audio['ogg']['path']} (audio/ogg," in agy_prompt_text
+          and "read_file on this video" not in agy_prompt_text, True)
 
 
 saved = {name: getattr(cfg, name) for name in

@@ -53,6 +53,10 @@ const broker = await fakeBroker({
       res.writeHead(200, { 'content-type': 'text/html', 'content-disposition': 'inline' })
       return res.end('<script>alert(document.cookie)</script>')
     }
+    if (p === 'voice.ogg') {
+      res.writeHead(200, { 'content-type': 'audio/ogg', 'content-disposition': "attachment; filename*=UTF-8''voice.ogg" })
+      return res.end(Buffer.from('OggS'))
+    }
     if (p === 'pic.png' || p in BYTES) {
       res.writeHead(200, { 'content-type': 'image/png', 'content-disposition': "attachment; filename*=UTF-8''pic.png", 'content-security-policy': "sandbox; default-src 'none'", 'x-content-type-options': 'nosniff' })
       return res.end(p === 'pic.png' ? Buffer.from([0x89, 0x50, 0x4e, 0x47]) : BYTES[p])
@@ -153,6 +157,8 @@ test('a download is always an attachment, never HTML on this origin, and sandbox
   assert.equal(pic.headers.get('content-type'), 'image/png')
   assert.equal(pic.headers.get('content-disposition'), "attachment; filename*=UTF-8''pic.png")
   assert.deepEqual([...new Uint8Array(await pic.arrayBuffer())], [0x89, 0x50, 0x4e, 0x47])
+  const voice = await get('/api/files/download?root=vault&path=voice.ogg')
+  assert.equal(voice.headers.get('content-type'), 'audio/ogg')
   assert.equal((await get('/api/files/download?root=vault&path=nope')).status, 404)
 })
 

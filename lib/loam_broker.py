@@ -756,12 +756,17 @@ INLINE_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 # operating system guessed, and on a phone it is often nothing at all.
 #
 # Images first -- these four are what the model can be shown inline -- then
-# documents, then the text and code a persona is asked to read.
+# video and audio, then documents, then the text and code a persona is asked
+# to read.
 ATTACHMENT_TYPES = {
     "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
     "gif": "image/gif", "webp": "image/webp",
 
     "mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm",
+
+    "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/ogg",
+    "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac",
+    "wav": "audio/wav", "flac": "audio/flac",
 
     "pdf": "application/pdf",
     "docx": ("application/vnd.openxmlformats-officedocument"

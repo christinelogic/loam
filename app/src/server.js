@@ -1461,7 +1461,7 @@ const FILES_TEXT_BODY = 13 * (1 << 20)
 
 // Types a browser draws without running anything. Everything else a download
 // carries goes out as bytes.
-const INERT_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'application/pdf', 'text/plain', 'audio/mpeg', 'audio/mp4', 'video/mp4', 'video/quicktime', 'video/webm'])
+const INERT_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'application/pdf', 'text/plain', 'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/aac', 'audio/wav', 'audio/x-wav', 'audio/flac', 'video/mp4', 'video/quicktime', 'video/webm'])
 
 // The query a Files route is relayed with, rebuilt from the names it takes. A
 // path is the host's to resolve, but one with a `.` or `..` segment, a
