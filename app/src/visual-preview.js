@@ -34,6 +34,9 @@ const DESKTOP_PAD_Y = 16
 const MAX_CAPTURE_HEIGHT = 6100
 const DEVICE_SCALE = 2
 const DEFAULT_TIMEOUT_MS = 20000
+// Linux sockaddr_un.sun_path is 108 bytes (107 chars + NUL); full Chromium
+// appends `/org.chromium.Chromium.XXXXXX/SingletonSocket` (45 bytes) to TMPDIR.
+const MAX_CHROMIUM_TMPDIR = 60
 
 const MIME_BY_EXT = {
   '.css': 'text/css; charset=utf-8',
@@ -483,7 +486,24 @@ function readPngDimensions(buf) {
 async function captureWithChromium({ url, viewportW, mode, isPhone, executable, timeoutMs }) {
   const profileBase = (process.env.TMPDIR && (() => { try { accessSync(process.env.TMPDIR, fsConstants.W_OK); return process.env.TMPDIR } catch { return null } })()) || os.tmpdir()
   const profile = await mkdtemp(path.join(profileBase, 'loam-vprev-'))
-  let child, timer, next = 0, buffered = '', failed = false
+  // Full Chromium (unlike chromium-headless-shell) binds a ProcessSingleton
+  // Unix socket under $TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket.
+  // When `profile` exceeds Linux's sun_path budget, give Chromium a short
+  // scratch TMPDIR (removed in finally) so nested TMPDIRs never abort startup.
+  let chromiumTmp = profile
+  let extraTmp = null
+  if (Buffer.byteLength(profile) > MAX_CHROMIUM_TMPDIR) {
+    for (const candidate of ['/tmp', os.tmpdir()]) {
+      if (Buffer.byteLength(candidate) > MAX_CHROMIUM_TMPDIR - 12) continue
+      try {
+        accessSync(candidate, fsConstants.W_OK)
+        extraTmp = await mkdtemp(path.join(candidate, 'lv-'))
+        chromiumTmp = extraTmp
+        break
+      } catch { /* try next */ }
+    }
+  }
+  let child, timer, next = 0, buffered = '', stderrTail = '', failed = false
   const pending = new Map()
   const decoder = new StringDecoder('utf8')
 
@@ -494,11 +514,16 @@ async function captureWithChromium({ url, viewportW, mode, isPhone, executable, 
     pending.clear()
   }
 
+  const withStderr = (msg) => {
+    const fatal = stderrTail.split('\n').map((l) => l.trim()).find((l) => /FATAL:|ERROR:.*Singleton/i.test(l))
+    return fatal ? `${msg} (${fatal})` : msg
+  }
+
   try {
     const env = {
       PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
       LANG: 'C.UTF-8',
-      TMPDIR: profile,
+      TMPDIR: chromiumTmp,
       XDG_CACHE_HOME: profile,
       XDG_CONFIG_HOME: profile,
     }
@@ -525,13 +550,17 @@ async function captureWithChromium({ url, viewportW, mode, isPhone, executable, 
     ]
     const hasChoom = Boolean(whichBinary('choom'))
     child = hasChoom
-      ? spawn('choom', ['-n', '800', '--', executable, ...args], { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env })
-      : spawn(executable, args, { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env })
+      ? spawn('choom', ['-n', '800', '--', executable, ...args], { detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env })
+      : spawn(executable, args, { detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env })
 
+    child.stdio[2].on('error', () => {})
+    child.stdio[2].on('data', (chunk) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1200)
+    })
     child.on('error', (err) => fail(new Error(`Visual preview browser failed to start: ${err.message}`)))
-    child.on('exit', () => fail(new Error('Visual preview browser exited unexpectedly.')))
-    child.stdio[3].on('error', () => fail(new Error('Visual preview pipe closed.')))
-    child.stdio[4].on('error', () => fail(new Error('Visual preview pipe closed.')))
+    child.on('exit', () => fail(new Error(withStderr('Visual preview browser exited unexpectedly.'))))
+    child.stdio[3].on('error', () => fail(new Error(withStderr('Visual preview pipe closed.'))))
+    child.stdio[4].on('error', () => fail(new Error(withStderr('Visual preview pipe closed.'))))
     child.stdio[4].on('data', (chunk) => {
       buffered += decoder.write(chunk)
       let end
@@ -627,6 +656,9 @@ async function captureWithChromium({ url, viewportW, mode, isPhone, executable, 
       try { process.kill(-child.pid, 'SIGKILL') } catch { /* already gone */ }
     }
     await rm(profile, { recursive: true, force: true }).catch(() => {})
+    if (extraTmp) {
+      await rm(extraTmp, { recursive: true, force: true }).catch(() => {})
+    }
   }
 }
 
@@ -650,7 +682,7 @@ export async function renderVisualPreview({
 
   const executable = findPreviewChrome(chrome)
   if (!executable) {
-    throw new Error('No headless Chromium binary found (expected chromium-headless-shell).')
+    throw new Error('No headless Chromium binary found (checked chromium-headless-shell, chromium, and google-chrome); no preview image was rendered.')
   }
 
   const resolvedUrl = resolveAppUrl(appUrl)

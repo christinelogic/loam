@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -103,6 +103,30 @@ test('renderVisualPreview renders through real /visual-frame.html at 390 and 760
       () => renderVisualPreview({ html: '<p>hi</p>', theme: 'nonexistent-theme', appUrl: null, chrome: CHROME }),
       /Unknown theme/,
     )
+
+    // Full Chromium binds $TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket;
+    // a deep TMPDIR (> 62 bytes) must still succeed without overflowing sun_path.
+    const deepTmp = path.join(dir, 'nested-tmpdir-exceeding-unix-socket-sun-path-budget-for-chromium')
+    await mkdir(deepTmp, { recursive: true })
+    const prevTmp = process.env.TMPDIR
+    process.env.TMPDIR = deepTmp
+    try {
+      const deep = await renderVisualPreview({
+        html: '<svg viewBox="0 0 120 40"><rect width="100" height="24" fill="var(--signal-crema)"/></svg>',
+        width: 760,
+        mode: 'light',
+        theme: 'latte',
+        appUrl: null,
+        chrome: CHROME,
+      })
+      assert.equal(deep.ok, true)
+      assert.ok(deep.path.startsWith(deepTmp + path.sep))
+      const deepBuf = await readFile(deep.path)
+      assert.equal(deepBuf.readUInt32BE(0), 0x89504e47)
+    } finally {
+      if (prevTmp === undefined) delete process.env.TMPDIR
+      else process.env.TMPDIR = prevTmp
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

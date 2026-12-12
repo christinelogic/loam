@@ -4171,6 +4171,14 @@ listener for immediate notification in an open page.
 - **`loam-inline-visuals` rewritten around principles + 3 SVG drawings:** Removed the table
   and recommendation-card examples and "comparisons / compact cards" framing across
   `loam-inline-visuals`, `loam-what-you-can-reach`, `loam-how-it-works`, and `docs/library/README.md`.
+- **Full Chromium `ProcessSingleton` socket-path budget (`app/src/visual-preview.js`, 2026-12-12):**
+  Unlike `chromium-headless-shell`, full `chromium` and `google-chrome` bind a `ProcessSingleton`
+  Unix domain socket at `$TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket` (+45 bytes).
+  Linux `sockaddr_un.sun_path` caps paths at 107 bytes + NUL, so passing a nested `profile`
+  directory longer than 60 bytes as Chromium's `TMPDIR` aborts startup with `FATAL: Socket path
+  too long`. `captureWithChromium()` now allocates a short `/tmp/lv-*` `TMPDIR` (cleaned up in
+  `finally`) whenever `profile` exceeds 60 bytes, and captures a bounded stderr tail so startup
+  failures report the Chromium fatal line instead of an opaque pipe-close error.
 
 
 
