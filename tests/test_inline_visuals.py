@@ -126,18 +126,46 @@ def main() -> int:
         os.environ.get("LOAM_VISUAL_CHROME")
         or os.environ.get("APP_PREVIEW_CHROME")
         or shutil.which("chromium-headless-shell")
+        or ("/usr/bin/chromium-headless-shell" if os.access("/usr/bin/chromium-headless-shell", os.X_OK) else None)
+        or ("/usr/local/bin/chromium-headless-shell" if os.access("/usr/local/bin/chromium-headless-shell", os.X_OK) else None)
         or shutil.which("chromium")
+        or shutil.which("google-chrome")
     )
-    if chrome:
-        with tempfile.TemporaryDirectory(prefix="loam-vprev-py-") as td:
-            out_png = Path(td) / "out.png"
-            sample = '<svg viewBox="0 0 240 80"><rect x="10" y="10" width="220" height="60" rx="8" fill="var(--persona-teal)"/></svg>'
-            res = subprocess.run(
-                [str(AGENTS / "bin" / "loam"), "visual", "--width", "390", "--mode", "dark",
-                 "--app-url", "", "--out", str(out_png)],
-                input=sample, capture_output=True, text=True, timeout=30,
-            )
+    with tempfile.TemporaryDirectory(prefix="loam-vprev-py-") as td:
+        out_png = Path(td) / "out.png"
+        sample = '<svg viewBox="0 0 240 80"><rect x="10" y="10" width="220" height="60" rx="8" fill="var(--persona-teal)"/></svg>'
+        res = subprocess.run(
+            [str(AGENTS / "bin" / "loam"), "visual", "--width", "390", "--mode", "dark",
+             "--app-url", "", "--out", str(out_png)],
+            input=sample, capture_output=True, text=True, timeout=30,
+        )
+        try:
             meta = json.loads(res.stdout) if res.stdout.strip() else {}
+        except ValueError:
+            meta = {}
+
+        # Test MCP engineer_server.py preview_visual over stdio JSON-RPC.
+        env = {**os.environ, "LOAM_APP_URL": "", "TMPDIR": td}
+        mcp_in = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "preview_visual",
+                "arguments": {"html": sample, "width": 760, "mode": "light"},
+            }}),
+        ]) + "\n"
+        mres = subprocess.run(
+            [sys.executable, str(AGENTS / "mcp" / "engineer_server.py")],
+            input=mcp_in, capture_output=True, text=True, env=env, timeout=30,
+        )
+        frames = [json.loads(l) for l in mres.stdout.splitlines() if l.strip()]
+        content = (frames[1].get("result") or {}).get("content", []) if len(frames) >= 2 else []
+        first_text = content[0].get("text", "") if content and content[0].get("type") == "text" else ""
+        try:
+            mcp_meta = json.loads(first_text) if first_text.strip() else {}
+        except ValueError:
+            mcp_meta = {}
+
+        if chrome:
             check(
                 "bin/loam visual renders PNG at 390 dark in local mode",
                 res.returncode == 0 and meta.get("ok") is True and out_png.is_file()
@@ -146,31 +174,30 @@ def main() -> int:
                 and meta.get("mode") == "dark",
                 f"rc={res.returncode} stdout={res.stdout[:200]!r} stderr={res.stderr[:200]!r}",
             )
-
-            # Test MCP engineer_server.py preview_visual over stdio JSON-RPC.
-            env = {**os.environ, "LOAM_APP_URL": "", "TMPDIR": td}
-            mcp_in = "\n".join([
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                    "name": "preview_visual",
-                    "arguments": {"html": sample, "width": 760, "mode": "light"},
-                }}),
-            ]) + "\n"
-            mres = subprocess.run(
-                [sys.executable, str(AGENTS / "mcp" / "engineer_server.py")],
-                input=mcp_in, capture_output=True, text=True, env=env, timeout=30,
-            )
-            frames = [json.loads(l) for l in mres.stdout.splitlines() if l.strip()]
-            content = (frames[1].get("result") or {}).get("content", []) if len(frames) >= 2 else []
             check(
                 "MCP engineer_server preview_visual returns text metadata and PNG image block",
                 mres.returncode == 0 and len(content) == 2
                 and content[0].get("type") == "text"
-                and json.loads(content[0]["text"]).get("ok") is True
+                and mcp_meta.get("ok") is True
                 and content[1].get("type") == "image"
                 and content[1].get("mimeType") == "image/png"
                 and len(content[1].get("data", "")) > 200,
-                f"rc={mres.returncode} content_types={[c.get('type') for c in content]} stderr={mres.stderr[-300:]!r}",
+                f"rc={mres.returncode} content_types={[c.get('type') for c in content]} text={first_text[:300]!r} stderr={mres.stderr[-300:]!r}",
+            )
+        else:
+            check(
+                "bin/loam visual explains cleanly when no Chromium is installed",
+                res.returncode != 0 and meta.get("ok") is False
+                and "chromium" in str(meta.get("error", "")).lower(),
+                f"rc={res.returncode} stdout={res.stdout[:200]!r} stderr={res.stderr[:200]!r}",
+            )
+            check(
+                "MCP engineer_server preview_visual returns text error when no Chromium is installed",
+                mres.returncode == 0 and len(content) == 1
+                and content[0].get("type") == "text"
+                and mcp_meta.get("ok") is False
+                and "chromium" in str(mcp_meta.get("error", "")).lower(),
+                f"rc={mres.returncode} content_types={[c.get('type') for c in content]} text={first_text[:300]!r} stderr={mres.stderr[-300:]!r}",
             )
 
     print(f"\n{'OK' if not fails else 'FAILED'}: {fails} failure(s)")
