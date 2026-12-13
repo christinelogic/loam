@@ -1,782 +1,1163 @@
 #!/usr/bin/env python3
-"""Tests for lib/loam_pr_accept.py on the real call path (no canonical_override).
+"""Real-CLI, real-git-object regression suite for `bin/loam-accept-pr` and `lib/loam_pr_accept.py`.
 
-Exercises:
-- Real platform project shape (`Project("Loam", repo / "engineer", ..., platform=True)`)
-  and real CLI subprocess with scratch LOAM_CONFIG (`wt.canonical(project)` == repo root).
-- Test-merge tree `T` pre-merge verification (no 3-way merges) + single post-merge tree check.
-- Self-finishing hold journal (`resolve_hold`): definite 405/409/422/403-ratelimit clear,
-  502-but-merged auto-completion, 502-never-merged bounded release, killed-after-merge
-  auto-completion, PID+start_ticks (N9), no double-tell, zero contributor text (N6/N7).
-- N5 hunk-counting & LF-only patch parser, N8 local readiness + copied ignored path,
-  N10 binary zero-change refusal, `.gitignore`, skip-CI, `(id, run_attempt)` run sort, Busy.
+Exercises the real `bin/loam-accept-pr` executable, `loam_worktree.sync_with_origin`,
+and `loam_results.kick_all` against real git objects and a `gh` stub on `PATH`
+inside production-layout scratch installs (`agents/engineer/` beside `agents/.git/`).
+Zero injected test-only kwargs in production code.
 """
 from __future__ import annotations
 
-import hashlib
+import atexit
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import getpass
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
-AGENTS = Path(__file__).resolve().parent.parent
-TMP = Path(tempfile.mkdtemp(prefix="loam-pr-accept-"))
-os.environ["LOAM_ATTENTION_DIR"] = str(TMP / "attention")
-os.environ["LOAM_WAITERS_DIR"] = str(TMP / "waiters")
-os.environ["LOAM_LOCK_DIR"] = str(TMP / "locks")
-os.environ["LOAM_HOST_SETTINGS"] = str(TMP / "settings.json")
-os.environ["LOAM_AI_LABS"] = str(TMP / "ai-labs")
-os.environ.pop("LOAM_RESULTS_KICK", None)
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(ROOT / "tests"))
 
-sys.path.insert(0, str(AGENTS / "lib"))
-import loam_attention as la  # noqa: E402
-import loam_engineer as eng  # noqa: E402
-import loam_lock  # noqa: E402
+if not os.environ.get("LOAM_CONFIG"):
+    _boot_dir = Path(tempfile.mkdtemp(prefix="loam-accept-boot-"))
+    _boot_cfg = _boot_dir / "loam.toml"
+    _boot_cfg.write_text(
+        f'user = "{getpass.getuser()}"\n[paths]\nhome = "{_boot_dir}/home"\n'
+        f'root = "{ROOT}"\nstate = "{_boot_dir}/state"\n',
+        encoding="utf-8",
+    )
+    os.environ["LOAM_CONFIG"] = str(_boot_cfg)
+    atexit.register(lambda d=_boot_dir: __import__("shutil").rmtree(d, ignore_errors=True))
+
 import loam_pr_accept as pa  # noqa: E402
 import loam_worktree as wt  # noqa: E402
+from pr_accept_lab import AcceptLab, BASE40, REPO_ROOT, cleanup_session  # noqa: E402
 
-results: list[bool] = []
+atexit.register(cleanup_session)
 
-
-def check(label: str, ok: bool, detail: object = "") -> None:
-    results.append(bool(ok))
-    print(f"{'PASS' if ok else 'FAIL'}  {label}")
-    if not ok and detail != "":
-        print(f"      {detail!r}"[:1200])
+_print_lock = threading.Lock()
+fails: list[str] = []
 
 
-def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
-    e = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", **(env or {})}
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, env=e).stdout.strip()
+def check(name: str, cond: bool, detail: Any = "") -> None:
+    with _print_lock:
+        if cond:
+            print(f"PASS  {name}", flush=True)
+        else:
+            print(f"FAIL  {name}: {detail}", flush=True)
+            fails.append(f"{name}: {detail}")
 
 
-def _blob_sha(data: bytes) -> str:
-    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+def _fresh_pr(name: str, *, files: dict[str, Any] | None = None, accept_on: bool = True,
+              title: str = "Fix greeting", opener: str = "ada-sample", **pr_kw: Any) -> AcceptLab:
+    lab = AcceptLab(name, accept_on=accept_on)
+    lab.fork_from()
+    lab.fork_commit(files if files is not None else {"docs/guide.txt": BASE40 + "line 41\n"})
+    lab.open_pr(7, title=title, opener=opener, **pr_kw)
+    return lab
 
 
-def _make_agent(name: str) -> None:
-    ws = TMP / "ai-labs" / name
-    ws.mkdir(parents=True, exist_ok=True)
-    (ws / "agent.json").write_text(json.dumps({"name": name, "workspace": str(ws), "vault": str(TMP / "vault")}))
+def _find_line(path: Path, needle: str, *, occurrence: int = 1) -> int:
+    hits = [i for i, ln in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if needle in ln]
+    if len(hits) < occurrence:
+        raise RuntimeError(f"needle {needle!r} (#{occurrence}) not found in {path}")
+    return hits[occurrence - 1]
 
 
-def _init_loam_pair(name: str) -> tuple[Path, Path, eng.Project]:
-    """Create bare origin + canonical checkout with an `engineer/` subdir + real platform Project."""
-    base = TMP / name
-    origin, canonical = base / "origin.git", base / "canonical"
-    origin.mkdir(parents=True)
-    _git(origin, "init", "--bare", "-b", "main")
-    subprocess.run(["git", "clone", str(origin), str(canonical)], capture_output=True, text=True, check=True)
-    _git(canonical, "config", "user.name", "Sam Maintainer")
-    _git(canonical, "config", "user.email", "100+sam-owner@users.noreply.github.com")
-    (canonical / "engineer").mkdir(exist_ok=True)
-    (canonical / "engineer" / "README.txt").write_text("harness dir\n", encoding="utf-8")
-    (canonical / "CLA.md").write_text((AGENTS / "CLA.md").read_text(encoding="utf-8"), encoding="utf-8")
-    (canonical / "app.txt").write_text("line 1\nline 2\nline 3\nline 4\nline 5\n", encoding="utf-8")
-    _git(canonical, "add", "CLA.md", "app.txt", "engineer/README.txt")
-    _git(canonical, "commit", "-m", "initial")
-    _git(canonical, "push", "-u", "origin", "main")
-    proj = eng.Project(name=f"Loam-{name}", root=canonical / "engineer", jobs=TMP / "jobs", platform=True)
-    return origin, canonical, proj
+def _expire_hold(lab: AcceptLab) -> None:
+    h = lab.hold()
+    assert h is not None
+    h["resolve_deadline_epoch"] = int(time.time()) - 5
+    lab.hold_path().write_text(json.dumps(h), encoding="utf-8")
 
 
-def _tree_map_from_repo(repo: Path, ref: str = "HEAD") -> dict[str, dict[str, str]]:
-    out = _git(repo, "ls-tree", "-r", ref)
-    m: dict[str, dict[str, str]] = {}
-    for ln in out.splitlines():
-        meta, path = ln.split("\t", 1)
-        mode, typ, sha = meta.split()
-        m[path] = {"mode": mode, "type": typ, "sha": sha}
-    return m
+# ---------------------------------------------------------------------------
+# 1. Ordinary install, switch boundary, & production canonical layout (p10, A_M01)
+# ---------------------------------------------------------------------------
+
+def test_ordinary_install_and_switch_boundary() -> None:
+    # Accept OFF refuses immediately with zero gh calls.
+    with _fresh_pr("accept_off", accept_on=False) as lab:
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("accept_off refuses with accept_disabled and zero gh calls",
+              rc != 0 and (res or {}).get("code") == "accept_disabled" and len(lab.calls()) == 0,
+              (rc, res, lab.calls()))
+
+    # LOAM_CONFIG pointing at accept_enabled=true cannot override /etc/loam/loam.toml=false.
+    check("DEFAULT_CONFIG_PATH is hardcoded /etc/loam/loam.toml",
+          pa.DEFAULT_CONFIG_PATH == Path("/etc/loam/loam.toml"),
+          pa.DEFAULT_CONFIG_PATH)
+    with _fresh_pr("switch_env", accept_on=False) as lab:
+        alt_cfg = lab.dir / "evil_loam.toml"
+        alt_cfg.write_text(
+            f'user = "{getpass.getuser()}"\n[paths]\nhome = "{lab.dir}/home"\nroot = "{lab.canon}"\n'
+            f'state = "{lab.dir}/state/loam"\n[feedback]\naccept_enabled = true\n',
+            encoding="utf-8",
+        )
+        rc, res, _, _ = lab.accept(digest="a" * 64, env=lab.env(LOAM_CONFIG=str(alt_cfg)))
+        check("LOAM_CONFIG cannot flip accept_enabled on",
+              rc != 0 and (res or {}).get("code") == "accept_disabled",
+              (rc, res))
+
+    # --check-hold when no hold stands makes zero gh calls.
+    with AcceptLab("no_hold", accept_on=False) as lab:
+        rc, res, _, _ = lab.cli("--check-hold")
+        check("resolve_hold when clear returns hold_active=False with zero gh calls",
+              rc == 0 and (res or {}).get("hold_active") is False and len(lab.calls()) == 0,
+              (rc, res, lab.calls()))
+
+    # Production layout: proj.root is <canon>/engineer, wt.canonical(proj) is <canon> (A_M01).
+    with AcceptLab("prod_layout") as lab:
+        g = lab.landing_gate()
+        check("production layout resolves canonical != engineer/ and hold in .git/ (A_M01)",
+              g["ready"] is True
+              and Path(g["project_root"]).name == "engineer"
+              and Path(g["canonical"]) == lab.canon
+              and Path(g["hold_path"]) == lab.canon / ".git" / "loam-sync-hold.json"
+              and not (lab.canon / "engineer" / "loam-sync-hold.json").exists(),
+              g)
+
+    # wt.sync_hold_path handles normal .git dir, worktree pointer, and refuses broken/FIFO .git.
+    with tempfile.TemporaryDirectory(prefix="loam-gitdir-") as td:
+        base = Path(td)
+        no_git = base / "no_git"; no_git.mkdir()
+        check("sync_hold_path None when .git missing", wt.sync_hold_path(no_git) is None)
+
+        bad_file = base / "bad_file"; bad_file.mkdir()
+        (bad_file / ".git").write_text("not a gitdir pointer\n", encoding="utf-8")
+        check("sync_hold_path None on garbage .git file", wt.sync_hold_path(bad_file) is None)
+
+        empty_dir = base / "empty_dir"; (empty_dir / ".git").mkdir(parents=True)
+        check("sync_hold_path None on .git dir without HEAD", wt.sync_hold_path(empty_dir) is None)
+
+        fifo_repo = base / "fifo_repo"; fifo_repo.mkdir()
+        os.mkfifo(fifo_repo / ".git")
+        check("sync_hold_path None on FIFO .git", wt.sync_hold_path(fifo_repo) is None)
+
+        wt_repo = base / "wt_repo"; wt_repo.mkdir()
+        real_gd = base / "real_gd"; real_gd.mkdir()
+        (real_gd / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (wt_repo / ".git").write_text(f"gitdir: {real_gd}\n", encoding="utf-8")
+        check("sync_hold_path resolves worktree .git pointer",
+              wt.sync_hold_path(wt_repo) == real_gd / "loam-sync-hold.json",
+              wt.sync_hold_path(wt_repo))
+
+    # Release install (loam.localMain=true) sync_with_origin is a clean no-op with zero alerts.
+    with AcceptLab("release_install", accept_on=False) as lab:
+        lab.g(lab.canon, "config", "loam.localMain", "true")
+        lab.main_commit({"docs/upstream.txt": "upstream\n"}, sync_canon=False)
+        g = lab.landing_gate()
+        check("release install (localMain=true) sync_with_origin no-ops without alert",
+              g["ready"] is True and lab.local_main() == lab.base and len(lab.facts()) == 0,
+              (g, lab.facts()))
 
 
-def _write_cfg(path: Path, enabled: bool) -> Path:
-    path.write_text(f"[feedback]\naccept_enabled = {'true' if enabled else 'false'}\n", encoding="utf-8")
-    return path
+# ---------------------------------------------------------------------------
+# 2. Happy path, live lock (X11), pre-merge hold (X12), PUT sha (X5), & tree matrix (p03)
+# ---------------------------------------------------------------------------
+
+def test_happy_path_lock_and_pre_merge_hold() -> None:
+    with _fresh_pr("happy") as lab:
+        probe_out = lab.dir / "pre_put_probe.json"
+        lock_file = lab.lock_path()
+        hold_file = lab.hold_path()
+        # Probe runs inside PUT /merge pre_hook to prove live lock IS held (X11) and
+        # pre-merge hold ALREADY exists on disk (X12) before GitHub merge is called.
+        hook = lab.write_hook("pre_put", f"""
+            import fcntl, json, pathlib
+            lf = pathlib.Path({str(lock_file)!r})
+            locked = False
+            if lf.exists():
+                fp = lf.open("a+")
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    locked = True
+                fp.close()
+            hf = pathlib.Path({str(hold_file)!r})
+            hd = json.loads(hf.read_text()) if hf.is_file() else None
+            pathlib.Path({str(probe_out)!r}).write_text(json.dumps({{"locked": locked, "hold": hd}}))
+        """)
+        lab.fault("PUT", r"/merge$", "", pre_hook=hook)
+        rc, res, _, _ = lab.accept(extra=("--thanks=Thank you, Ada!",))
+        probe = json.loads(probe_out.read_text(encoding="utf-8")) if probe_out.is_file() else {}
+        merges = lab.state().get("merges") or []
+        comments = lab.state().get("comments") or []
+        rf = lab.result_json()
+        check("happy path lands with verified tree, 1 thanks, cleared hold, and result file",
+              rc == 0 and (res or {}).get("ok") is True and (res or {}).get("state") == "landed"
+              and lab.local_main() == lab.tip() and lab.tip() != lab.base
+              and lab.hold() is None and (rf or {}).get("state") == "landed"
+              and len(merges) == 1 and len(comments) == 1 and comments[0]["body"] == "Thank you, Ada!",
+              (rc, res, rf, len(merges), comments))
+        check("X11: live lock is held during PUT /merge",
+              probe.get("locked") is True, probe)
+        check("X12: pre-merge hold exists with merge_in_flight before PUT /merge",
+              isinstance(probe.get("hold"), dict) and probe["hold"].get("state") == "merge_in_flight"
+              and int(probe["hold"].get("pid") or 0) > 0,
+              probe)
+        check("X5: PUT /merge payload includes exact pinned head sha",
+              len(merges) == 1 and (merges[0].get("payload") or {}).get("sha") == lab.head(),
+              merges)
+
+    # Also prove loam_lock.Busy returns code=busy cleanly (X11 complement).
+    with _fresh_pr("busy_lock") as lab:
+        lock_file = lab.lock_path()
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        with lock_file.open("a+", encoding="utf-8") as fp:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            p = lab.py(f"""
+                import json, loam_pr_accept as pa
+                r = pa.carry_over_pr(7, expected_head_sha={lab.head()!r},
+                                     expected_diff_sha256={lab.engine_digest()['digest']!r},
+                                     expected_title="Fix greeting", repo_slug={lab.slug!r}, lock_wait_s=0.1)
+                print(json.dumps(r))
+            """)
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        res = json.loads(p.stdout.strip().splitlines()[-1]) if p.returncode == 0 else None
+        check("loam_lock.Busy returns code=busy cleanly with zero merges",
+              (res or {}).get("code") == "busy" and len(lab.state().get("merges") or []) == 0,
+              (p.returncode, res, p.stderr[-200:]))
+
+    # Hold write failure refuses before PUT /merge is ever called (X12 complement).
+    with _fresh_pr("hold_unwritable") as lab:
+        lab.hold_path().mkdir()
+        rc, res, _, _ = lab.accept()
+        check("X12: unwritable hold refuses with hold_write_failed and zero merges",
+              rc != 0 and (res or {}).get("code") == "hold_write_failed"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
 
 
-def _push_commit_to_origin(origin: Path, *, files: dict[str, tuple[bytes, str]],
-                           author_name: str = "Ada Sample", author_email: str = "200+ada-sample@users.noreply.github.com",
-                           title: str = "Commit", message: str = "Body", delete_paths: list[str] | None = None) -> tuple[str, str]:
-    work = Path(tempfile.mkdtemp(dir=TMP, prefix="gh-squash-"))
-    subprocess.run(["git", "clone", str(origin), str(work)], capture_output=True, text=True, check=True)
-    _git(work, "checkout", "main")
-    for dp in (delete_paths or []):
-        if (work / dp).exists():
-            _git(work, "rm", "--quiet", dp)
-    for rel, (content, mode) in files.items():
-        fp = work / rel
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_bytes(content)
-        if mode == "100755":
-            fp.chmod(0o755)
-        _git(work, "add", rel)
-    env = {"GIT_AUTHOR_NAME": author_name, "GIT_AUTHOR_EMAIL": author_email,
-           "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"}
-    _git(work, "commit", "-m", title, "-m", message, env=env)
-    sha, tree = _git(work, "rev-parse", "HEAD"), _git(work, "rev-parse", "HEAD^{tree}")
-    _git(work, "push", "origin", "main")
-    shutil.rmtree(work, ignore_errors=True)
-    return sha, tree
+def test_tree_matrix_and_single_merge_base() -> None:
+    # Behind main (unrelated file) lands cleanly with both changes present.
+    with AcceptLab("behind_unrel") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"docs/new_doc.txt": "hello\n"})
+        lab.open_pr()
+        lab.main_commit({"lib/unrelated.py": "U = 1\n"})
+        rc, res, _, _ = lab.accept()
+        check("behind-main unrelated PR lands with both changes intact",
+              rc == 0 and (res or {}).get("state") == "landed"
+              and (lab.canon / "docs/new_doc.txt").read_text() == "hello\n"
+              and (lab.canon / "lib/unrelated.py").read_text() == "U = 1\n",
+              (rc, res))
+
+    # Behind main (same file) refused pre-merge as needs_update (no 3-way merge).
+    with AcceptLab("behind_same") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"docs/guide.txt": BASE40 + "pr bottom\n"})
+        lab.open_pr()
+        lab.main_commit({"docs/guide.txt": "main top\n" + BASE40})
+        rc, res, _, _ = lab.accept()
+        check("behind-main same-file PR refused pre-merge as needs_update",
+              rc != 0 and (res or {}).get("state") == "needs_update"
+              and len(lab.state().get("merges") or []) == 0 and lab.hold() is None,
+              (rc, res))
+
+    # Vanished parent directory (A_M22): main renames olddir/ -> newdir/, PR adds olddir/two.txt.
+    with AcceptLab("vanished_dir") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"olddir/two.txt": "two\n"})
+        lab.open_pr()
+        lab.main_commit(mv=[("olddir/one.txt", "newdir/one.txt")])
+        rc, res, _, _ = lab.accept()
+        check("A_M22: PR resurrecting vanished directory refused pre-merge as needs_update",
+              rc != 0 and (res or {}).get("state") == "needs_update"
+              and len(lab.state().get("merges") or []) == 0 and not (lab.canon / "olddir").exists(),
+              (rc, res))
+
+    # Clean rename + executable mode 100755 land with exact tree SHA.
+    with AcceptLab("rename_and_exec") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"docs/run.sh": "#!/bin/sh\necho ok\n"}, mv=[("docs/guide.txt", "docs/manual.txt")],
+                        modes={"docs/run.sh": "+x"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        mode_in_git = lab.g(lab.canon, "ls-tree", "HEAD", "docs/run.sh")
+        check("clean rename + 100755 script lands with verified mode and tree",
+              rc == 0 and (res or {}).get("state") == "landed" and mode_in_git.startswith("100755 "),
+              (rc, res, mode_in_git))
+
+    # Rename over main-edited file refused pre-merge as needs_update.
+    with AcceptLab("rename_main_edit") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit(mv=[("docs/guide.txt", "docs/manual.txt")])
+        lab.open_pr()
+        lab.main_commit({"docs/guide.txt": BASE40 + "main edit\n"})
+        rc, res, _, _ = lab.accept()
+        check("rename over main-edited file refused pre-merge as needs_update",
+              rc != 0 and (res or {}).get("state") == "needs_update"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # S4: file->dir and dir->file kind swaps refused pre-merge as path_kind_change.
+    with AcceptLab("file_to_dir") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"README.md/sub.txt": "sub\n"}, rm=["README.md"])
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("S4: file->dir swap refused pre-merge as path_kind_change",
+              rc != 0 and (res or {}).get("code") == "path_kind_change"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    with AcceptLab("dir_to_file") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"pkg": "now a file\n"}, rm=["pkg/a.py"])
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("S4: dir->file swap refused pre-merge as path_kind_change",
+              rc != 0 and (res or {}).get("code") == "path_kind_change"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # S4: non-UTF-8 filename (rendered as U+FFFD by GitHub API, confirmed empirically Q4).
+    with AcceptLab("latin1_name") as lab:
+        lab.fork_from(lab.base)
+        raw_p = os.fsencode(str(lab.fork)) + b"/docs/caf\xe9.txt"
+        with open(raw_p, "wb") as fp:
+            fp.write(b"hi\n")
+        subprocess.run(["git", "-C", str(lab.fork), "add", "--", b"docs/caf\xe9.txt"],
+                       env=lab.genv(), check=True)
+        body = (
+            "Add cafe\n\n"
+            f"Signed-off-by: {lab.author[0]} <{lab.author[1]}>\n"
+            f"Contributor-agreement: CLA-1.0 {lab.author[0]} <{lab.author[1]}>\n"
+        )
+        lab.g(lab.fork, "commit", "-q", "-m", body)
+        h = lab.g(lab.fork, "rev-parse", "HEAD")
+        lab.g(lab.fork, "push", "-q", "-f", str(lab.origin), f"{h}:refs/pull/7/head")
+        lab.open_pr(title="Add cafe")
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("S4: non-UTF-8 filename (U+FFFD) refused pre-merge as unsupported_filename",
+              rc != 0 and (res or {}).get("code") == "unsupported_filename"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # S1 (p04): Criss-cross two-merge-base attack — ALL 4 variants refused pre-merge!
+    with AcceptLab("crisscross") as lab:
+        # Build history on main: base -> P1 (secfix=FIXED), base -> J (secfix=VULN), M = merge(P1, J) keeping FIXED.
+        lab.main_commit({"lib/secfix.py": "SEC = 'FIXED'\n"}, msg="P1 security fix")
+        p1 = lab.tip()
+        lab.g(lab.maint, "checkout", "-q", "-b", "branch_j", lab.base)
+        (lab.maint / "lib/secfix.py").write_text("SEC = 'VULN'\n", encoding="utf-8")
+        (lab.maint / "docs/j.txt").write_text("j\n", encoding="utf-8")
+        lab.g(lab.maint, "add", "-A")
+        lab.g(lab.maint, "commit", "-q", "-m", "J old branch")
+        j = lab.g(lab.maint, "rev-parse", "HEAD")
+        lab.g(lab.maint, "checkout", "-q", "main")
+        lab.g(lab.maint, "merge", "-q", "--no-ff", "-s", "ours", "-m", "Merge J keeping fix", j)
+        lab.g(lab.maint, "push", "-q", "origin", "main")
+        lab.g(lab.canon, "fetch", "-q", "origin")
+        lab.g(lab.canon, "merge", "-q", "--ff-only", "origin/main")
+        m_tip = lab.tip()
+
+        cc_ok = True
+        cc_detail = []
+        for idx, (start, other, keep_tree_from, force_mb) in enumerate((
+            (j, p1, p1, p1),
+            (j, p1, j, p1),
+            (p1, j, p1, j),
+            (p1, j, j, j),
+        ), start=10):
+            lab.fork_from(start)
+            lab.fork_commit({"docs/typo.txt": f"typo {idx}\n"}, n=idx, push=False)
+            c1 = lab.g(lab.fork, "rev-parse", "HEAD")
+            # Merge the other ancestor so git merge-base --all M H == {P1, J}.
+            tree_src = lab.g(lab.origin, "rev-parse", f"{keep_tree_from}^{{tree}}")
+            # Put docs/typo.txt into that tree via temporary index on fork.
+            lab.g(lab.fork, "read-tree", tree_src)
+            (lab.fork / "docs/typo.txt").write_text(f"typo {idx}\n", encoding="utf-8")
+            lab.g(lab.fork, "add", "docs/typo.txt")
+            tr_h = lab.g(lab.fork, "write-tree")
+            h_msg = (
+                f"Merge other ({idx})\n\n"
+                f"Signed-off-by: {lab.author[0]} <{lab.author[1]}>\n"
+                f"Contributor-agreement: CLA-1.0 {lab.author[0]} <{lab.author[1]}>\n"
+            )
+            h_sha = lab.g(lab.fork, "commit-tree", tr_h, "-p", c1, "-p", other, "-m", h_msg)
+            lab.g(lab.fork, "push", "-q", "-f", str(lab.origin), f"{h_sha}:refs/pull/{idx}/head")
+            mbs = lab.g(lab.origin, "merge-base", "--all", m_tip, h_sha).splitlines()
+            assert len(mbs) == 2, f"expected 2 merge bases, got {mbs}"
+            lab.open_pr(idx, title=f"Fix typo {idx}")
+            lab.set_state(lambda s, mb=force_mb: s.__setitem__("force_compare_mb", mb))
+            rc, res, _, _ = lab.accept(idx, digest="a" * 64)
+            if not (rc != 0 and (res or {}).get("state") == "needs_update" and lab.tip() == m_tip):
+                cc_ok = False
+                cc_detail.append((idx, rc, res))
+        sec_now = (lab.canon / "lib/secfix.py").read_text(encoding="utf-8")
+        check("S1 (p04): all 4 criss-cross two-merge-base variants refused pre-merge as needs_update",
+              cc_ok and sec_now == "SEC = 'FIXED'\n" and len(lab.state().get("merges") or []) == 0,
+              (cc_detail, sec_now))
+
+    # S1: >250 commits and incomplete commits list refused.
+    with _fresh_pr("commits_cap") as lab:
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("overrides", {"commits": 251}))
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("S1: PR reporting >250 commits refused pre-merge as too_large",
+              rc != 0 and (res or {}).get("code") == "too_large"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+    with _fresh_pr("commits_incomplete") as lab:
+        lab.fork_commit({"docs/second.txt": "2\n"})
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("max_commits_return", 1))
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("S1: incomplete PR commits list refused pre-merge as too_large",
+              rc != 0 and (res or {}).get("code") == "too_large"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # Self-check: compute_tree_sha(main_tree) must match expected_main_tree_sha (tree_hash_mismatch).
+    fake_blob = "1" * 40
+    mt = {"a.txt": {"mode": "100644", "type": "blob", "sha": fake_blob}}
+    man = {"added_or_mod": {"b.txt": {"head_mode": "100644", "head_blob": fake_blob}},
+           "deleted": set(), "all_paths": {"b.txt"}}
+    ok_sc, sc_code, _, _ = pa.verify_and_build_expected_tree_sha(mt, mt, man, expected_main_tree_sha="0" * 40)
+    check("tree_hash_mismatch self-check refuses disagreed main tree SHA",
+          not ok_sc and sc_code == "tree_hash_mismatch", (ok_sc, sc_code))
+
+    # X3: head_tree vs mb_tree unlisted difference refused as tree_mismatch.
+    with AcceptLab("head_tree_cov") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"docs/a.txt": "a\n", "docs/sneak.txt": "sneak\n"})
+        lab.open_pr(drop_compare_file="docs/sneak.txt")
+        rc, res, _, _ = lab.accept()
+        check("X3: unlisted head_tree difference refused pre-merge as tree_mismatch",
+              rc != 0 and (res or {}).get("code") == "tree_mismatch"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # Clean update-branch merge commit lands.
+    with AcceptLab("update_branch") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"docs/pr.txt": "pr\n"})
+        lab.main_commit({"docs/other.txt": "other\n"})
+        lab.fork_commit(merge_main=True)
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("clean update-branch merge commit lands cleanly",
+              rc == 0 and (res or {}).get("state") == "landed"
+              and (lab.canon / "docs/pr.txt").read_text() == "pr\n"
+              and (lab.canon / "docs/other.txt").read_text() == "other\n",
+              (rc, res))
+
+    # Binary NUL file refused; empty text blob allowed.
+    with AcceptLab("binary_and_empty") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"docs/bin.dat": b"\x00\x01\x02\x03"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("binary NUL file refused pre-merge as binary_or_incomplete",
+              rc != 0 and (res or {}).get("code") == "binary_or_incomplete",
+              (rc, res))
+    with AcceptLab("empty_file") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"docs/empty.txt": ""})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("genuinely empty new file (EMPTY_BLOB_SHA) lands cleanly",
+              rc == 0 and (res or {}).get("state") == "landed" and (lab.canon / "docs/empty.txt").read_bytes() == b"",
+              (rc, res))
+
+    # Disallowed paths & modes: symlink, .github/, .gitattributes, .gitignore, harness, excluded.
+    for label, files, want_code in (
+        ("symlink", {"docs/link": ("symlink", "../README.md")}, "touches_symlink"),
+        (".github", {".github/workflows/x.yml": "name: x\n"}, "touches_github"),
+        (".gitattributes", {".gitattributes": "* text=auto\n"}, "touches_gitattributes"),
+        (".gitignore", {".gitignore": "*.tmp\n"}, "touches_gitignore"),
+        ("harness", {"engineer/CLAUDE.md": "pwn\n"}, "touches_local_ignored_path"),
+        ("excluded", {"docs/secret.local": "pwn\n"}, "touches_local_ignored_path"),
+    ):
+        with AcceptLab(f"refuse_{label.strip('.')}") as lab:
+            lab.fork_from(lab.base)
+            lab.fork_commit(files)
+            lab.open_pr()
+            d = lab.engine_digest()
+            rc, res, _, _ = lab.accept(digest=d["digest"] or ("a" * 64))
+            check(f"disallowed {label} refused pre-merge as {want_code}",
+                  rc != 0 and (res or {}).get("code") == want_code
+                  and len(lab.state().get("merges") or []) == 0,
+                  (rc, res))
+
+    # File cap >= 300 refused.
+    with _fresh_pr("file_cap") as lab:
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("overrides", {"changed_files": 300}))
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("changed_files >= 300 refused pre-merge as too_large",
+              rc != 0 and (res or {}).get("code") == "too_large",
+              (rc, res))
+
+    # Full real-repo compute_tree_sha self-check across all tracked files.
+    if (REPO_ROOT / ".git").exists():
+        real_tree = pa._local_tree_map(REPO_ROOT, "HEAD")
+        want_sha = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD^{tree}"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip().lower()
+        got_sha = pa.compute_tree_sha(real_tree)
+        check(f"compute_tree_sha matches real repo HEAD ({len(real_tree)} files)",
+              got_sha == want_sha and len(real_tree) > 100,
+              (got_sha, want_sha, len(real_tree)))
 
 
-def _compute_expected_tree_sha(origin: Path, *, files: dict[str, tuple[bytes, str]], delete_paths: list[str] | None = None) -> tuple[str, dict[str, dict[str, str]]]:
-    """Compute exact git tree SHA + tree map for applying `files`/`delete_paths` onto origin/main."""
-    work = Path(tempfile.mkdtemp(dir=TMP, prefix="tree-calc-"))
-    subprocess.run(["git", "clone", str(origin), str(work)], capture_output=True, text=True, check=True)
-    _git(work, "checkout", "main")
-    for dp in (delete_paths or []):
-        if (work / dp).exists():
-            _git(work, "rm", "--quiet", dp)
-    for rel, (content, mode) in files.items():
-        fp = work / rel
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_bytes(content)
-        if mode == "100755":
-            fp.chmod(0o755)
-        _git(work, "add", rel)
-    tsha = _git(work, "write-tree")
-    _git(work, "commit", "-m", "preview", env={"GIT_AUTHOR_NAME": "x", "GIT_AUTHOR_EMAIL": "x@x", "GIT_COMMITTER_NAME": "x", "GIT_COMMITTER_EMAIL": "x@x"})
-    tmap = _tree_map_from_repo(work, "HEAD")
-    shutil.rmtree(work, ignore_errors=True)
-    return tsha, tmap
+def test_binding_recheck_authorship_and_force_push() -> None:
+    # X7: wrong --diff-sha256 refused as diff_mismatch.
+    with _fresh_pr("diff_mismatch") as lab:
+        rc, res, _, _ = lab.accept(digest="0" * 64)
+        check("X7: wrong --diff-sha256 refused pre-merge as diff_mismatch",
+              rc != 0 and (res or {}).get("code") == "diff_mismatch"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # X13: title mismatch at first snapshot refused before compare/merge.
+    with _fresh_pr("title_first") as lab:
+        rc, res, _, _ = lab.accept(title="Different expected title", digest="a" * 64)
+        check("X13: title mismatch at first snapshot refused as title_changed",
+              rc != 0 and (res or {}).get("code") == "title_changed"
+              and not any("compare/" in c for c in lab.calls()),
+              (rc, res, lab.calls()))
+
+    # Hidden bidi unicode & [skip ci] in title refused.
+    for lbl, bad_t, want_c in (
+        ("hidden_unicode", "Fix\u202e greeting", "hidden_unicode_title"),
+        ("skip_ci", "Fix greeting [skip ci]", "skip_ci_directive"),
+    ):
+        with _fresh_pr(f"title_{lbl}", title=bad_t) as lab:
+            rc, res, _, _ = lab.accept(title=bad_t, digest="a" * 64)
+            check(f"PR title with {lbl} refused as {want_c}",
+                  rc != 0 and (res or {}).get("code") == want_c,
+                  (rc, res))
+
+    # X4: PR retitled between 1st GET /pulls/7 and pre-merge recheck (2nd GET /pulls/7).
+    with _fresh_pr("recheck_title") as lab:
+        hook = lab.write_hook("recheck_title", f"""
+            import json
+            p = {str(lab.state_path)!r}
+            s = json.load(open(p))
+            s["prs"]["7"]["title"] = "Sneak title"
+            json.dump(s, open(p, "w"))
+        """)
+        lab.fault("GET", r"pulls/7$", "", post_hook=hook, times=1)
+        rc, res, _, _ = lab.accept()
+        check("X4: PR changed before pre-merge recheck refused as title_changed with zero merges",
+              rc != 0 and (res or {}).get("code") == "title_changed"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # X5: force-push right before PUT /merge -> GitHub 409 because PUT sends sha -> head_moved, hold cleared!
+    with _fresh_pr("force_push_put") as lab:
+        old_head = lab.head()
+        digest = lab.engine_digest()["digest"]
+        new_head = lab.fork_commit({"docs/sneak.txt": "sneak\n"}, push=False)
+        lab.g(lab.fork, "push", "-q", "-f", str(lab.origin), f"{new_head}:refs/hidden/new")
+        lab.fault("PUT", r"/merge$", "", pre_hook=f"git -C {lab.origin} update-ref refs/pull/7/head {new_head}")
+        rc, res, _, _ = lab.accept(head=old_head, digest=digest)
+        check("X5: force-push right before PUT /merge refused via 409 head_moved with hold cleared",
+              rc != 0 and (res or {}).get("code") == "head_moved" and lab.hold() is None
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res, lab.hold()))
+
+    # Non-opener author, bot opener, missing trailers refused.
+    with AcceptLab("author_mismatch") as lab:
+        lab.fork_from(author=("Other Dev", "999+other-dev@users.noreply.github.com"))
+        lab.fork_commit({"docs/x.txt": "x\n"})
+        lab.open_pr(opener="ada-sample")
+        rc, res, _, _ = lab.accept()
+        check("non-opener commit author refused as author_mismatch",
+              rc != 0 and (res or {}).get("code") == "author_mismatch", (rc, res))
+
+    with _fresh_pr("bot_opener", opener="some-bot[bot]", opener_type="Bot") as lab:
+        rc, res, _, _ = lab.accept()
+        check("bot opener refused as bot_opener",
+              rc != 0 and (res or {}).get("code") == "bot_opener", (rc, res))
+
+    with AcceptLab("no_trailers") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/x.txt": "x\n"}, trailers=False)
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("missing DCO/CLA trailers refused as terms_failed",
+              rc != 0 and (res or {}).get("code") == "terms_failed", (rc, res))
 
 
-def _sample_pr(
-    canonical: Path, origin: Path, *, head_sha: str, merge_base_sha: str | None = None,
-    files_add: dict[str, tuple[bytes, str]] | None = None, delete_paths: list[str] | None = None,
-    compare_files: list[dict] | None = None,
-    title: str = "Add greeting helper", opener: str = "ada-sample",
-    commit_author_login: str | None = None,
-    commit_author_name: str = "Ada Sample",
-    commit_author_email: str = "200+ada-sample@users.noreply.github.com",
-    include_dco: bool = True, include_cla: bool = True,
-    extra_commits: list[dict] | None = None,
-    head_tree_override: dict[str, dict[str, str]] | None = None,
-    mb_tree_override: dict[str, dict[str, str]] | None = None,
-    wf_runs: list[dict] | None = None, run_jobs: list[dict] | None = None,
-):
-    main_sha = _git(canonical, "rev-parse", "main")
-    mb = merge_base_sha or main_sha
-    f_add = {"hello.txt": (b"hello world\n", "100644")} if files_add is None else files_add
-    del_p = delete_paths or []
-    mb_tree = mb_tree_override if mb_tree_override is not None else _tree_map_from_repo(canonical, mb)
-    if head_tree_override is not None:
-        head_tree = head_tree_override
-    else:
-        head_tree = dict(mb_tree)
-        for dp in del_p:
-            head_tree.pop(dp, None)
-        for p, (data, mode) in f_add.items():
-            head_tree[p] = {"mode": mode, "type": "blob", "sha": _blob_sha(data)}
-    exp_tree_sha, _ = _compute_expected_tree_sha(origin, files=f_add, delete_paths=del_p)
+# ---------------------------------------------------------------------------
+# 3. Local canonical state, stat-dirty refresh (S11), disk collisions (S4/X8), --no-overwrite-ignore (X1/X2)
+# ---------------------------------------------------------------------------
 
-    if compare_files is None:
-        compare_files = []
-        for p, (data, _) in f_add.items():
-            st = "modified" if p in mb_tree else "added"
-            patch = "@@ -0,0 +1 @@\n+" + data.decode("utf-8", errors="replace").rstrip("\n")
-            compare_files.append({"filename": p, "status": st, "additions": 1, "deletions": 0, "changes": 1, "patch": patch, "sha": _blob_sha(data)})
-        for dp in del_p:
-            compare_files.append({"filename": dp, "status": "removed", "additions": 0, "deletions": 1, "changes": 1, "patch": "@@ -1 +0,0 @@\n-old"})
+def test_local_state_and_disk_collisions() -> None:
+    # S11: mtime-only stat-dirty tracked file succeeds after update-index --refresh.
+    with _fresh_pr("stat_dirty") as lab:
+        p = lab.canon / "docs/guide.txt"
+        st = p.stat()
+        os.utime(p, (st.st_atime + 60, st.st_mtime + 60))
+        rc, res, _, _ = lab.accept()
+        check("S11: mtime-only stat-dirty canonical still accepts cleanly",
+              rc == 0 and (res or {}).get("state") == "landed", (rc, res))
 
-    trailers = []
-    if include_dco:
-        trailers.append(f"Signed-off-by: {commit_author_name} <{commit_author_email}>")
-    if include_cla:
-        trailers.append(f"Contributor-agreement: CLA-1.0 {commit_author_name} <{commit_author_email}>")
-    msg = f"{title}\n\n" + "\n".join(trailers) + ("\n" if trailers else "")
-    pr_obj = {
-        "number": 7, "state": "open", "draft": False, "merged": False,
-        "title": title, "author_association": "NONE", "changed_files": len(compare_files),
-        "mergeable": True, "mergeable_state": "clean",
-        "user": {"login": opener, "type": "User"},
-        "base": {"ref": "main", "sha": main_sha, "repo": {"full_name": "sam-owner/demo"}},
-        "head": {"ref": "fix-greeting", "sha": head_sha, "repo": {"full_name": f"{opener}/demo"}},
-    }
-    gh_login = opener if commit_author_login is None else commit_author_login
-    commits = [{
-        "sha": head_sha, "parents": [{"sha": mb}],
-        "author": {"login": gh_login} if gh_login else None,
-        "commit": {"author": {"name": commit_author_name, "email": commit_author_email}, "message": msg},
-    }] + list(extra_commits or [])
-    if wf_runs is None:
-        wf_runs = [{"id": 10, "run_attempt": 1, "path": ".github/workflows/checks.yml", "event": "pull_request",
-                    "head_sha": head_sha, "status": "completed", "conclusion": "success"}]
-    if run_jobs is None:
-        run_jobs = [
-            {"id": 1, "name": "Commit sign-off & CLA", "head_sha": head_sha, "status": "completed", "conclusion": "success"},
-            {"id": 2, "name": "App tests (npm test)", "head_sha": head_sha, "status": "completed", "conclusion": "success"},
-            {"id": 3, "name": "Runtime tests (tests/run-all)", "head_sha": head_sha, "status": "completed", "conclusion": "success"},
-        ]
-    trees = {head_sha: head_tree, mb: mb_tree}
-    return {
-        "pr": pr_obj, "mb": mb, "files": compare_files, "trees": trees, "commits": commits,
-        "wf_runs": wf_runs, "run_jobs": run_jobs, "exp_tree_sha": exp_tree_sha,
-    }
+    # Real dirty tracked file, detached HEAD, local ahead, diverged refused.
+    with _fresh_pr("tracked_dirty") as lab:
+        (lab.canon / "README.md").write_text("dirty\n", encoding="utf-8")
+        rc, res, _, _ = lab.accept()
+        check("dirty tracked file refused as canonical_dirty",
+              rc != 0 and (res or {}).get("code") == "canonical_dirty", (rc, res))
 
+    with _fresh_pr("detached") as lab:
+        lab.g(lab.canon, "checkout", "-q", "--detach", "HEAD")
+        rc, res, _, _ = lab.accept()
+        check("detached HEAD refused as canonical_not_on_main",
+              rc != 0 and (res or {}).get("code") == "canonical_not_on_main", (rc, res))
 
-def _make_gh(fx: dict, *, on_merge=None, on_pr_get=None, squash_author_login: str | None = None,
-             thanks_log: list[str] | None = None):
-    pr_obj = fx["pr"]
-    opener = pr_obj["user"]["login"]
+    with _fresh_pr("local_ahead") as lab:
+        (lab.canon / "docs/local_commit.txt").write_text("ahead\n", encoding="utf-8")
+        lab.g(lab.canon, "add", "docs/local_commit.txt")
+        lab.g(lab.canon, "commit", "-q", "-m", "unpushed")
+        rc, res, _, _ = lab.accept()
+        check("local main ahead refused as local_main_ahead",
+              rc != 0 and (res or {}).get("code") == "local_main_ahead", (rc, res))
 
-    def gh_api(ep: str, *, method: str = "GET", payload=None, timeout: int = 60):
-        if ep.endswith("/pulls/7") and method == "GET":
-            if on_pr_get:
-                on_pr_get()
-            return 200, dict(pr_obj), ""
-        if "/compare/" in ep and method == "GET":
-            return 200, {"merge_base_commit": {"sha": fx["mb"]}, "files": fx["files"]}, ""
-        if "/git/trees/" in ep and method == "GET":
-            sha = ep.split("/git/trees/", 1)[1].split("?", 1)[0]
-            if sha in fx["trees"]:
-                t = [{"path": k, **v} for k, v in fx["trees"][sha].items()]
-                # Include a synthetic directory tree entry to prove tree-entries are filtered out!
-                t.append({"path": "engineer", "mode": "040000", "type": "tree", "sha": "e" * 40})
-                return 200, {"truncated": False, "tree": t}, ""
-            return 404, {}, "tree missing"
-        if ep.endswith("/pulls/7/merge") and method == "PUT":
-            assert on_merge is not None, "Unexpected PUT /merge call"
-            return on_merge(payload)
-        if "/commits/" in ep and method == "GET":
-            lg = opener if squash_author_login is None else squash_author_login
-            return 200, {"author": {"login": lg} if lg else None}, ""
-        if ep.endswith("/issues/7/comments") and method == "POST":
-            if thanks_log is not None:
-                thanks_log.append(str((payload or {}).get("body") or ""))
-            return 201, {"id": 555}, ""
-        return 404, {}, f"unhandled {method} {ep}"
+    with _fresh_pr("diverged") as lab:
+        (lab.canon / "docs/local_commit.txt").write_text("ahead\n", encoding="utf-8")
+        lab.g(lab.canon, "add", "docs/local_commit.txt")
+        lab.g(lab.canon, "commit", "-q", "-m", "local branch")
+        lab.main_commit({"docs/remote_commit.txt": "remote\n"}, sync_canon=False)
+        rc, res, _, _ = lab.accept()
+        check("diverged main refused as main_diverged",
+              rc != 0 and (res or {}).get("code") == "main_diverged", (rc, res))
 
-    def gh_pag(ep: str, *, list_key=None, max_pages: int = 10, timeout: int = 60):
-        if "/pulls/7/commits" in ep:
-            return fx["commits"], False
-        if "/actions/runs?" in ep:
-            return fx["wf_runs"], False
-        if "/actions/runs/" in ep and "/jobs" in ep:
-            return fx["run_jobs"], False
-        return [], False
+    # S4 / X8: untracked file at created path, untracked file blocking parent dir, untracked dir blocking file, pycache dir->file.
+    with AcceptLab("untracked_same") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/new_untracked.txt": "from pr\n"})
+        lab.open_pr()
+        (lab.canon / "docs/new_untracked.txt").write_text("local untracked\n", encoding="utf-8")
+        rc, res, _, _ = lab.accept()
+        check("S4/X8: untracked file at created path refused pre-merge",
+              rc != 0 and (res or {}).get("code") == "touches_local_ignored_path"
+              and (lab.canon / "docs/new_untracked.txt").read_text() == "local untracked\n"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
 
-    return gh_api, gh_pag
+    with AcceptLab("untracked_parent_file") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/blocker/child.txt": "from pr\n"})
+        lab.open_pr()
+        (lab.canon / "docs/blocker").write_text("file blocking dir\n", encoding="utf-8")
+        rc, res, _, _ = lab.accept()
+        check("S4: untracked file blocking parent dir refused pre-merge",
+              rc != 0 and (res or {}).get("code") == "touches_local_ignored_path"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
 
+    with AcceptLab("untracked_dir_block") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/dirblock": "file where dir exists\n"})
+        lab.open_pr()
+        (lab.canon / "docs/dirblock").mkdir()
+        (lab.canon / "docs/dirblock/keep.txt").write_text("keep\n", encoding="utf-8")
+        rc, res, _, _ = lab.accept()
+        check("S4: untracked directory at created file path refused pre-merge",
+              rc != 0 and (res or {}).get("code") == "touches_local_ignored_path"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
 
-def _do_squash(origin: Path, files: dict[str, tuple[bytes, str]], *, delete_paths: list[str] | None = None,
-               author_name: str = "Ada Sample", author_email: str = "200+ada-sample@users.noreply.github.com"):
-    def _on_merge(payload):
-        sha, _ = _push_commit_to_origin(origin, files=files, delete_paths=delete_paths,
-                                        author_name=author_name, author_email=author_email,
-                                        title=payload["commit_title"], message=payload["commit_message"])
-        return 200, {"merged": True, "sha": sha}, ""
-    return _on_merge
+    with AcceptLab("dir_to_file_pycache") as lab:
+        lab.fork_from()
+        lab.fork_commit({"pkg": "now a file\n"}, rm=["pkg/a.py"])
+        lab.open_pr()
+        (lab.canon / "pkg/__pycache__").mkdir()
+        (lab.canon / "pkg/__pycache__/a.pyc").write_bytes(b"pyc")
+        rc, res, _, _ = lab.accept()
+        check("S4: dir->file with __pycache__ inside refused pre-merge with zero merges",
+              rc != 0 and (res or {}).get("code") in ("path_kind_change", "touches_local_ignored_path")
+              and len(lab.state().get("merges") or []) == 0
+              and (lab.canon / "pkg/__pycache__/a.pyc").is_file(),
+              (rc, res))
+
+    # X1: ordinary wt.sync_with_origin MUST use --no-overwrite-ignore.
+    with AcceptLab("x1_ord_sync") as lab:
+        (lab.canon / "docs/keep.local").write_text("LOCAL SECRET\n", encoding="utf-8")
+        lab.main_commit({"docs/keep.local": "REMOTE OVERWRITE\n"}, sync_canon=False)
+        g = lab.landing_gate()
+        check("X1: ordinary wt.sync_with_origin refuses to overwrite ignored local file",
+              g["ready"] is False
+              and (lab.canon / "docs/keep.local").read_text() == "LOCAL SECRET\n"
+              and lab.local_main() == lab.base,
+              g)
+
+    # X2: engine post-merge fast-forward MUST use --no-overwrite-ignore.
+    with AcceptLab("x2_post_ff") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/race_ign.txt": "from pr\n"})
+        lab.open_pr()
+        excl = lab.canon / ".git/info/exclude"
+        target = lab.canon / "docs/race_ign.txt"
+        hook = lab.write_hook("x2_ign", f"""
+            with open({str(excl)!r}, "a") as f: f.write("docs/race_ign.txt\\n")
+            with open({str(target)!r}, "w") as f: f.write("LOCAL IGNORED\\n")
+        """)
+        lab.fault("PUT", r"/merge$", "", post_hook=hook)
+        rc, res, _, _ = lab.accept()
+        check("X2: post-merge ff refuses to overwrite newly ignored file (ff_failed, file intact)",
+              rc != 0 and (res or {}).get("state") == "merged_sync_failed"
+              and (res or {}).get("code") == "ff_failed"
+              and target.read_text() == "LOCAL IGNORED\n"
+              and (lab.hold() or {}).get("state") == "ff_failed",
+              (rc, res, lab.hold()))
 
 
-try:
-    _make_agent("ada")
-    _make_agent("bo")
-    (TMP / "settings.json").write_text(json.dumps({"system": {"persona": "ada"}}))
-    cfg_on = _write_cfg(TMP / "on.toml", True)
-    cfg_off = _write_cfg(TMP / "off.toml", False)
+# ---------------------------------------------------------------------------
+# 4. Hold lifecycle, unified settle, S2/S3/S5/S6/S7/S10, Minute-11, kill-at-line (p05, p06)
+# ---------------------------------------------------------------------------
 
-    # 0. Zero canonical_override anywhere in lib/loam_pr_accept.py
-    src_text = (AGENTS / "lib" / "loam_pr_accept.py").read_text(encoding="utf-8")
-    check("no canonical_override, seal, tmpfs, or post-merge 3-way multiset remain in engine",
-          all(tok not in src_text for tok in (
-              "canonical_override", "unshare", "tmpfs", "prlimit", "export_exact_tree",
-              "_main_touched_paths", "_parse_raw_diff_tree_z", "verify_squashed_merge",
-          )))
+def test_hold_lifecycle_and_recoveries() -> None:
+    # A_M06 + S7 + S5 + X10: tree mismatch terminal hold + failed tell retried once + terminal refusal text + --clear-hold.
+    with _fresh_pr("tree_mismatch_s7") as lab:
+        base_tree = lab.g(lab.origin, "rev-parse", f"{lab.base}^{{tree}}")
+        lab.set_state(lambda s: s.__setitem__("tamper_tree", base_tree))
+        att_dir = lab.dir / "state/loam/attention"
+        os.chmod(att_dir, 0o500)
+        rc, res, _, _ = lab.accept()
+        h_after_fail = lab.hold() or {}
+        check("A_M06 + S7: tree_mismatch holds terminally and does NOT mark told_codes on tell failure",
+              rc != 0 and (res or {}).get("state") == "merged_sync_failed"
+              and (res or {}).get("code") == "tree_mismatch"
+              and lab.local_main() == lab.base
+              and h_after_fail.get("state") == "post_merge_mismatch"
+              and "tree_mismatch" not in (h_after_fail.get("told_codes") or []),
+              (rc, res, h_after_fail))
 
-    # 1. N1 + N3 + N6 + N7: Real platform project shape + real CLI subprocess with scratch LOAM_CONFIG
-    o_n1, c_n1, p_n1 = _init_loam_pair("n1-real-path")
-    check("N1: platform Project.root is engineer/ while wt.canonical(proj) is repo root",
-          p_n1.root == c_n1 / "engineer" and wt.canonical(p_n1) == c_n1)
-    check("N3: wt.sync_hold_path returns None on engineer/ (no .git), never a working-tree path",
-          wt.sync_hold_path(p_n1.root) is None and wt.sync_hold_path(c_n1) == c_n1 / ".git" / "loam-sync-hold.json")
+        # S5 + X10: terminal hold landing refusal names --clear-hold and NEVER "remove that file".
+        g = lab.landing_gate()
+        detail = str((g.get("result") or {}).get("detail") or "")
+        check("S5 + X10: terminal hold refuses landing with --clear-hold (never 'remove that file')",
+              g["ready"] is False and "--clear-hold --confirm-origin-main" in detail
+              and "remove that file" not in detail.lower(),
+              g)
 
-    wt_dir, gd_dir = TMP / "wt-ptr", TMP / "gd-ptr"
-    wt_dir.mkdir(); gd_dir.mkdir()
-    (wt_dir / ".git").write_text(f"gitdir: {gd_dir}\n", encoding="utf-8")
-    check("N3: sync_hold_path resolves valid .git pointer and returns None for dangling pointer",
-          wt.sync_hold_path(wt_dir) == gd_dir / "loam-sync-hold.json" and wt.sync_hold_path(TMP / "no-git") is None)
+        # S7: once attention dir is writable, next --check-hold tells the agent ONCE; later sweeps do NOT re-tell.
+        os.chmod(att_dir, 0o700)
+        _, r1, _, _ = lab.cli("--check-hold")
+        _, r2, _, _ = lab.cli("--check-hold")
+        lab.sweep(kicks_on=False)
+        facts = lab.facts()
+        check("S7: failed tell retried once when writable, recorded in told_codes, never duplicated",
+              (r1 or {}).get("tell") == "told" and (r2 or {}).get("already_told") is True
+              and "tree_mismatch" in ((lab.hold() or {}).get("told_codes") or [])
+              and len(facts) == 1,
+              (r1, r2, lab.hold(), facts))
 
-    # Engine writes hold -> landing's wt.canonical_ready refuses with ZERO contributor text (N1 + N6)
-    pa.write_sync_hold(wt.canonical(p_n1), {
-        "state": "post_merge_mismatch", "code": "tree_mismatch", "pr_number": 7,
-        "repo": "sam-owner/demo", "message": "INJECT_PATH_OR_TITLE_SECRET",
-    })
-    r_ready: dict = {}
-    ok_cr = wt.canonical_ready(wt.canonical(p_n1), r_ready)
-    check("N1 + N6: hold written by engine blocks wt.canonical_ready with zero contributor text",
-          not ok_cr and "loam-sync-hold.json" in r_ready.get("detail", "")
-          and "tree_mismatch" in r_ready.get("detail", "")
-          and "INJECT_PATH_OR_TITLE_SECRET" not in r_ready.get("detail", "")
-          and not (p_n1.root / "loam-sync-hold.json").exists(), r_ready)
-    # Also test wt.sync_with_origin directly when raw hold file on disk carries an untrusted "message" field!
-    wt.sync_hold_path(c_n1).write_text(json.dumps({
-        "state": "post_merge_mismatch", "code": "tree_mismatch", "pr_number": 7,
-        "message": "RAW_ON_DISK_CONTRIBUTOR_SECRET",
-    }), encoding="utf-8")
-    raw_refusal = wt.sync_with_origin(c_n1) or ""
-    check("N6 direct: wt.sync_with_origin ignores raw on-disk hold 'message' field",
-          "tree_mismatch" in raw_refusal and "RAW_ON_DISK_CONTRIBUTOR_SECRET" not in raw_refusal, raw_refusal)
+        # --inspect-hold and --clear-hold confirm SHA check.
+        rc_i, insp, _, _ = lab.cli("--inspect-hold")
+        rc_bad, bad_clr, _, _ = lab.cli("--clear-hold", f"--confirm-origin-main={'0' * 40}")
+        rc_ok, ok_clr, _, _ = lab.cli("--clear-hold", f"--confirm-origin-main={lab.tip()}", "--reason=inspected")
+        check("--inspect-hold and --clear-hold require matching origin/main SHA",
+              rc_i == 0 and (insp or {}).get("hold_active") is True
+              and rc_bad != 0 and (bad_clr or {}).get("code") == "origin_main_mismatch"
+              and rc_ok == 0 and (ok_clr or {}).get("cleared") is True and lab.hold() is None,
+              (insp, bad_clr, ok_clr))
 
-    # Real CLI subprocess with scratch LOAM_CONFIG pointing paths.root = c_n1!
-    scratch_loam_toml = TMP / "scratch-loam.toml"
-    scratch_loam_toml.write_text(
-        f'[paths]\nhome = "{TMP}"\nroot = "{c_n1}"\n[feedback]\naccept_enabled = false\n', encoding="utf-8"
-    )
-    cli_env = {**os.environ, "LOAM_CONFIG": str(scratch_loam_toml)}
-    cli_p = subprocess.run([sys.executable, str(AGENTS / "bin" / "loam-accept-pr"), "--inspect-hold"],
-                           capture_output=True, text=True, env=cli_env, check=False)
-    cli_out = json.loads(cli_p.stdout)
-    check("N1 real CLI path: bin/loam-accept-pr --inspect-hold finds .git/loam-sync-hold.json via scratch LOAM_CONFIG",
-          cli_p.returncode == 0 and cli_out["hold_active"] is True
-          and cli_out["hold_path"] == str(c_n1 / ".git" / "loam-sync-hold.json"), (cli_out, cli_p.stderr))
-    pa.clear_sync_hold_file(c_n1)
+    # X6: post-merge sole-parent check refuses parent_mismatch terminally.
+    with _fresh_pr("parent_mismatch") as lab:
+        moved = lab.main_commit({"lib/zz.py": "z\n"}, sync_canon=False)
+        lab.g(lab.origin, "update-ref", "refs/heads/main", lab.base)
+        lab.fault("PUT", r"/merge$", "", pre_hook=f"git -C {lab.origin} update-ref refs/heads/main {moved}")
+        rc, res, _, _ = lab.accept()
+        check("X6: concurrent push before PUT triggers terminal parent_mismatch hold",
+              rc != 0 and (res or {}).get("state") == "merged_sync_failed"
+              and (res or {}).get("code") == "parent_mismatch"
+              and (lab.hold() or {}).get("state") == "post_merge_mismatch"
+              and lab.local_main() == lab.base,
+              (rc, res, lab.hold()))
 
-    # N7: bad repo slug refused
-    r_bad_slug = pa.carry_over_pr(7, expected_head_sha="a" * 40, config_path=cfg_on, project=p_n1, repo_slug="../evil/slug")
-    check("N7: invalid repo_slug refused before lock/network",
-          not r_bad_slug["ok"] and r_bad_slug["code"] == "invalid_repo_slug", r_bad_slug)
+    # A_M07 + S2 + S5 + S10: 502-but-merged keeps resolving hold; resolving text says "do not remove the file";
+    # kick_all() with LOAM_RESULTS_KICK=0 settles it cleanly; LOAM_OFFLINE=1 skips resolver.
+    with _fresh_pr("502_merged_s10") as lab:
+        lab.fault("PUT", r"/merge$", "then_status", arg=502)
+        rc, res, _, _ = lab.accept(extra=("--thanks=Thank you!",))
+        g = lab.landing_gate()
+        detail = str((g.get("result") or {}).get("detail") or "")
+        check("A_M07 + S5: 502-but-merged keeps merge_uncertain hold and landing says 'do not remove the file'",
+              rc != 0 and (res or {}).get("state") == "merge_uncertain"
+              and (lab.hold() or {}).get("state") == "merge_uncertain"
+              and g["ready"] is False and "do not remove the file" in detail.lower()
+              and "--clear-hold" not in detail and "remove that file" not in detail.lower(),
+              (rc, res, g))
 
-    # Off-switch ignores LOAM_CONFIG env override
-    old_lc = os.environ.get("LOAM_CONFIG")
-    os.environ["LOAM_CONFIG"] = str(cfg_on)
-    try:
-        check("accept_enabled ignores LOAM_CONFIG env override",
-              pa.accept_enabled(config_path=cfg_off) is False and pa.accept_enabled(config_path=cfg_on) is True)
-    finally:
-        if old_lc is None: os.environ.pop("LOAM_CONFIG", None)
-        else: os.environ["LOAM_CONFIG"] = old_lc
+        # Offline sweep does NOT resolve hold.
+        p_off = lab.py("import json, loam_results; print(json.dumps(loam_results.kick_all()))",
+                       env=lab.env(LOAM_OFFLINE="1", LOAM_TEST_INSTALL_CONFIG="1", LOAM_RESULTS_KICK="0"))
+        check("kick_all skips resolve_hold when LOAM_OFFLINE=1",
+              p_off.returncode == 0 and lab.hold() is not None, (p_off.returncode, p_off.stderr[-200:], lab.hold()))
 
-    # 2. N5 hunk-counting + LF-only patch parser; N10 binary zero-change; .gitignore; skip-CI; (id, run_attempt) sort
-    hunk_patch = "@@ -1,2 +1,4 @@\n ctx\n+++ secret_token\n+ok\rhidden_cr_secret\n+ok\u2028hidden_ls_secret\n-old\n"
-    added_lns = pa._extract_added_lines(hunk_patch)
-    check("N5: _extract_added_lines keeps '++ secret_token' inside hunk and splits strictly on LF (keeps CR/U+2028)",
-          "++ secret_token" in added_lns and any("hidden_cr_secret" in x for x in added_lns)
-          and any("hidden_ls_secret" in x for x in added_lns), added_lns)
+        # S10: Online sweep with LOAM_RESULTS_KICK=0 settles hold completely!
+        lab.sweep(kicks_on=False)
+        check("S10: kick_all() resolves hold even when kicks_enabled() is False",
+              lab.hold() is None and lab.local_main() == lab.tip()
+              and (lab.result_json() or {}).get("state") == "landed"
+              and len(lab.state().get("comments") or []) == 1,
+              (lab.hold(), lab.result_json(), lab.state().get("comments")))
 
-    ok_gi, c_gi, _, _ = pa.check_pr_files_and_modes(
-        [{"filename": "sub/.gitignore", "status": "added", "patch": "@@ -0,0 +1 @@\n+!engineer/CLAUDE.md"}],
-        {"sub/.gitignore": {"mode": "100644", "sha": "a" * 40}}, {},
-    )
-    check(".gitignore refused as touches_gitignore", not ok_gi and c_gi == "touches_gitignore", (ok_gi, c_gi))
+    # X9 + Minute-11 backstop: 502-unmerged held until deadline, released after, late merge triggers remote_ff_unverified.
+    with _fresh_pr("502_unmerged_m11") as lab:
+        lab.fault("PUT", r"/merge$", "status", arg=502)
+        rc, res, _, _ = lab.accept()
+        lab.sweep(kicks_on=False)
+        check("X9: 502-unmerged stays held before 10-minute deadline",
+              rc != 0 and (res or {}).get("state") == "merge_uncertain"
+              and (lab.hold() or {}).get("state") == "merge_uncertain",
+              (rc, res, lab.hold()))
+        _expire_hold(lab)
+        lab.sweep(kicks_on=False)
+        check("502-unmerged releases cleanly after deadline with result file and 1 tell",
+              lab.hold() is None and (lab.result_json() or {}).get("code") == "merge_unresolved_released"
+              and len(lab.facts()) == 1,
+              (lab.hold(), lab.result_json(), lab.facts()))
+        # Minute 11: late commit arrives on origin/main, next landing_gate fast-forwards and fires remote_ff_unverified once.
+        lab.main_commit({"docs/late.txt": "minute 11\n"}, sync_canon=False)
+        g = lab.landing_gate()
+        facts_m11 = [f for f in lab.facts() if "remote_ff_unverified" in (f.get("fact") or "")]
+        check("Minute-11 backstop: dev sync_with_origin emits remote_ff_unverified alert once",
+              g["ready"] is True and lab.local_main() == lab.tip() and len(facts_m11) == 1,
+              (g, facts_m11))
 
-    ok_bin, c_bin, _, _ = pa.check_pr_files_and_modes(
-        [{"filename": "blob.bin", "status": "added", "changes": 0, "patch": None}],
-        {"blob.bin": {"mode": "100644", "sha": _blob_sha(b"\x00\x01\x02")}}, {},
-    )
-    check("N10: binary file (patch=None, changes=0, non-empty blob) refused as binary_or_incomplete",
-          not ok_bin and c_bin == "binary_or_incomplete", (ok_bin, c_bin))
+    # S2: stale merge_commit_sha, fetch fail after merge, git replica lag, unreachable GitHub all stay non-terminal and recover.
+    with _fresh_pr("stale_mc_sha") as lab:
+        lab.fault("PUT", r"/merge$", "then_status", arg=502)
+        lab.accept()
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("overrides", {"merge_commit_sha": "c8f51aaf" + "0" * 32}))
+        rc_c, res_c, _, _ = lab.cli("--check-hold")
+        check("S2: stale merge_commit_sha settles immediately from origin/main tip",
+              rc_c == 0 and (res_c or {}).get("completed") is True and lab.hold() is None
+              and lab.local_main() == lab.tip(),
+              (rc_c, res_c, lab.hold()))
 
-    ok_empty, c_empty, _, _ = pa.check_pr_files_and_modes(
-        [{"filename": "empty.txt", "status": "added", "changes": 0, "patch": None}],
-        {"empty.txt": {"mode": "100644", "sha": pa.EMPTY_BLOB_SHA}}, {},
-    )
-    check("N10: truly empty 0-byte file (EMPTY_BLOB_SHA) still allowed", ok_empty and c_empty == "ok", (ok_empty, c_empty))
+    with _fresh_pr("fetch_fail_after") as lab:
+        lab.fault("PUT", r"/merge$", "", post_hook=f"mv {lab.origin} {lab.origin}.off")
+        rc, res, _, _ = lab.accept()
+        os.rename(str(lab.origin) + ".off", lab.origin)
+        check("S2: fetch fail after merge stays merge_uncertain (not terminal)",
+              rc != 0 and (res or {}).get("state") == "merge_uncertain"
+              and (lab.hold() or {}).get("state") == "merge_uncertain",
+              (rc, res, lab.hold()))
+        rc_c, res_c, _, _ = lab.cli("--check-hold")
+        check("S2: fetch fail recovers cleanly to landed on next --check-hold",
+              rc_c == 0 and (res_c or {}).get("completed") is True and lab.hold() is None
+              and lab.local_main() == lab.tip(),
+              (rc_c, res_c))
 
-    ok_cp, _, _, m_cp = pa.check_pr_files_and_modes(
-        [{"filename": "copied.cfg", "previous_filename": "app.txt", "status": "copied", "changes": 0, "patch": None}],
-        {"copied.cfg": {"mode": "100644", "sha": "b" * 40}}, {"app.txt": {"mode": "100644", "sha": "b" * 40}},
-    )
-    check("N8: copied file included in created_paths for local ignored check",
-          ok_cp and "copied.cfg" in m_cp["created_paths"], (ok_cp, m_cp))
+    with _fresh_pr("replica_lag") as lab:
+        lab.fault("PUT", r"/merge$", "",
+                  post_hook=f"git -C {lab.origin} update-ref refs/hidden/main refs/heads/main && "
+                            f"git -C {lab.origin} update-ref refs/heads/main {lab.base}")
+        rc, res, _, _ = lab.accept()
+        check("S2: git replica lag stays merge_uncertain (not terminal)",
+              rc != 0 and (res or {}).get("state") == "merge_uncertain"
+              and (lab.hold() or {}).get("state") == "merge_uncertain",
+              (rc, res, lab.hold()))
+        lab.g(lab.origin, "update-ref", "refs/heads/main", "refs/hidden/main")
+        rc_c, res_c, _, _ = lab.cli("--check-hold")
+        check("S2: git replica lag recovers cleanly to landed",
+              rc_c == 0 and (res_c or {}).get("completed") is True and lab.hold() is None
+              and lab.local_main() == lab.tip(),
+              (rc_c, res_c))
 
-    check("skip-CI directive detected across variants",
-          all(pa.has_skip_ci(s) for s in ("[skip ci]", "Fix [CI SKIP]", "x [no ci]", "[skip actions]", "skip-checks: true"))
-          and not pa.has_skip_ci("Fix normal title"))
+    with _fresh_pr("gh_unreachable_hold") as lab:
+        lab.fault("PUT", r"/merge$", "status", arg=502)
+        lab.accept()
+        lab.fault("GET", r"pulls/7$", "transport")
+        rc_c, res_c, _, _ = lab.cli("--check-hold")
+        h = lab.hold() or {}
+        check("S2/p10: unreachable GitHub keeps merge_uncertain, never relabels orphaned_*",
+              rc_c == 0 and (res_c or {}).get("waiting") is True and h.get("state") == "merge_uncertain"
+              and not str(h.get("code") or "").startswith("orphaned_"),
+              (rc_c, res_c, h))
 
-    # Checks run sort by (id, run_attempt)
-    h_chk = "a" * 40
-    runs_sort = [
-        {"id": 100, "run_attempt": 1, "path": ".github/workflows/checks.yml", "event": "pull_request", "head_sha": h_chk, "status": "completed", "conclusion": "success"},
-        {"id": 100, "run_attempt": 2, "path": ".github/workflows/checks.yml", "event": "pull_request", "head_sha": h_chk, "status": "completed", "conclusion": "failure"},
-        {"id": 99, "run_attempt": 5, "path": ".github/workflows/checks.yml", "event": "pull_request", "head_sha": h_chk, "status": "completed", "conclusion": "success"},
+    # S6 + S10: 4xx classification and "Base branch was modified" retry.
+    with _fresh_pr("405_base_mod_transient") as lab:
+        lab.fault("PUT", r"/merge$", "status", arg=405, times=1,
+                  body={"message": "Base branch was modified. Review and try the merge again."})
+        rc, res, _, _ = lab.accept()
+        check("S6: transient 405 'Base branch was modified' retries inside lock and lands",
+              rc == 0 and (res or {}).get("state") == "landed" and lab.hold() is None,
+              (rc, res, lab.hold()))
+
+    with _fresh_pr("405_base_mod_persist") as lab:
+        lab.fault("PUT", r"/merge$", "status", arg=405, times=5,
+                  body={"message": "Base branch was modified. Review and try the merge again."})
+        rc, res, _, _ = lab.accept()
+        check("S6: persistent 405 'Base branch was modified' clears hold as merge_retryable (not conflict)",
+              rc != 0 and (res or {}).get("code") == "merge_retryable"
+              and (res or {}).get("state") == "failed" and lab.hold() is None
+              and "same place" not in str((res or {}).get("message") or "").lower(),
+              (rc, res, lab.hold()))
+
+    with _fresh_pr("405_branch_prot") as lab:
+        lab.fault("PUT", r"/merge$", "status", arg=405,
+                  body={"message": "At least 1 approving review is required."})
+        rc, res, _, _ = lab.accept()
+        check("S6: 405 branch protection clears hold as merge_refused_405 (not 'same place')",
+              rc != 0 and (res or {}).get("code") == "merge_refused_405" and lab.hold() is None
+              and "same place" not in str((res or {}).get("message") or "").lower(),
+              (rc, res, lab.hold()))
+
+    for lbl, msg in (("rate_limit", "You have exceeded a secondary rate limit."),
+                     ("other_403", "Resource not accessible by personal access token")):
+        with _fresh_pr(f"403_{lbl}") as lab:
+            lab.fault("PUT", r"/merge$", "status", arg=403, body={"message": msg})
+            rc, res, _, _ = lab.accept()
+            check(f"S10: 403 ({lbl}) confirmed unmerged clears hold immediately",
+                  rc != 0 and (res or {}).get("code") == "merge_refused_403" and lab.hold() is None,
+                  (rc, res, lab.hold()))
+
+    with _fresh_pr("405_dirty_conflict") as lab:
+        hook_dirty = lab.write_hook("dirty_conflict", f"""
+            import json
+            p = {str(lab.state_path)!r}
+            s = json.load(open(p))
+            s["prs"]["7"]["overrides"] = {{"mergeable": False, "mergeable_state": "dirty"}}
+            json.dump(s, open(p, "w"))
+        """)
+        lab.fault("PUT", r"/merge$", "status", arg=405, body={"message": "Pull Request is not mergeable"},
+                  post_hook=hook_dirty)
+        rc, res, _, _ = lab.accept()
+        check("S6: 405 with mergeable=False returns needs_update / 'Loam changed in the same place'",
+              rc != 0 and (res or {}).get("code") == "conflict" and (res or {}).get("state") == "needs_update"
+              and "same place" in str((res or {}).get("message") or "").lower() and lab.hold() is None,
+              (rc, res, lab.hold()))
+
+    # A_M09: PID reuse detection via /proc/<pid>/stat start ticks.
+    with _fresh_pr("pid_ticks") as lab:
+        lab.fault("PUT", r"/merge$", "then_status", arg=502)
+        lab.accept()
+        h = lab.hold()
+        assert h is not None
+        h["state"] = "merge_in_flight"
+        h["pid"] = os.getpid()            # LIVE PID!
+        h["pid_start_ticks"] = 999999999  # Mismatched start ticks -> reused PID!
+        lab.hold_path().write_text(json.dumps(h), encoding="utf-8")
+        rc_c, res_c, _, _ = lab.cli("--check-hold")
+        check("A_M09: mismatched pid_start_ticks is NOT treated as live writer",
+              rc_c == 0 and (res_c or {}).get("active_writer") is not True
+              and (res_c or {}).get("completed") is True and lab.hold() is None,
+              (rc_c, res_c, lab.hold()))
+
+
+def test_timeouts() -> None:
+    check("production timeout constants are bounded (GITHUB=60, THANKS=15)",
+          pa.GITHUB_TIMEOUT_S == 60 and pa.THANKS_TIMEOUT_S == 15,
+          (pa.GITHUB_TIMEOUT_S, pa.THANKS_TIMEOUT_S))
+
+    # PUT /merge timeout (tests _gh_api TimeoutExpired handling -> merge_http_0 -> check-hold lands).
+    with _fresh_pr("put_timeout") as lab:
+        lab.fault("PUT", r"/merge$", "hang_after", arg=3)
+        digest = lab.engine_digest()["digest"]
+        p = lab.py(f"""
+            import json, loam_pr_accept as pa
+            pa.GITHUB_TIMEOUT_S = 1
+            r = pa.carry_over_pr(7, expected_head_sha={lab.head()!r}, expected_diff_sha256={digest!r},
+                                 expected_title="Fix greeting", repo_slug={lab.slug!r},
+                                 thanks_message="Thank you!", notify_agent="iris",
+                                 result_file={str(lab.result_path())!r})
+            print(json.dumps(r))
+        """)
+        res = json.loads(p.stdout.strip().splitlines()[-1]) if p.returncode == 0 else None
+        rc_c, res_c, _, _ = lab.cli("--check-hold")
+        check("S2: PUT /merge timeout writes merge_http_0 hold and check-hold completes cleanly",
+              (res or {}).get("state") == "merge_uncertain" and (res or {}).get("code") == "merge_http_0"
+              and rc_c == 0 and (res_c or {}).get("completed") is True and lab.hold() is None
+              and lab.local_main() == lab.tip() and len(lab.state().get("comments") or []) == 1,
+              (res, rc_c, res_c, lab.state().get("comments")))
+
+    # Real unmodified THANKS_TIMEOUT_S=15 end-to-end (direct path).
+    with _fresh_pr("thanks_timeout_real") as lab:
+        lab.fault("POST", r"/comments$", "hang_before", arg=18)
+        t0 = time.monotonic()
+        rc, res, _, _ = lab.accept(extra=("--thanks=Thank you!",), timeout=40)
+        elapsed = time.monotonic() - t0
+        check("S3: thanks POST hang finishes cleanly at 15s (landed, comment_error=thanks_timeout, hold cleared)",
+              rc == 0 and (res or {}).get("state") == "landed"
+              and (res or {}).get("comment_error") == "thanks_timeout"
+              and lab.hold() is None and lab.local_main() == lab.tip() and 14.0 <= elapsed < 25.0,
+              (rc, res, round(elapsed, 1), lab.hold()))
+
+
+def test_kill_at_every_critical_line() -> None:
+    # p05: SIGKILL at EVERY critical line in lib/loam_pr_accept.py, followed by --check-hold recovery.
+    pa_file = ROOT / "lib" / "loam_pr_accept.py"
+    kill_points = [
+        ("pre_merge_hold", 'st_m, m_data, m_err = _gh_api(', 1, False),
+        ("after_put_200", 'return _settle_hold_locked(canonical, hold_base, notify_agent=notify_agent)', 1, True),
+        ("before_ff", 'ff = _inert_git(canonical, "merge", "--ff-only", "--no-overwrite-ignore", cand_sha', 1, True),
+        ("after_ff_before_save", '_save({"verified_sha": cand_sha, "merge_sha": cand_sha, "ff_done": True})', 1, True),
+        ("before_meta_get", '_, mc = _gh_dict(f"repos/{slug}/commits/{cand_sha}"', 1, True),
+        ("before_thanks_post", 'comment_id, comment_err = _post_thanks(slug, pr_num, thanks_msg)', 1, True),
+        ("after_thanks_before_save", '_save({"thanks_comment_id": comment_id, "thanks_error": comment_err})', 1, True),
+        ("before_result_file", '_write_result_file(result_file, out)', 3, True),
+        ("before_clear_hold", 'clear_sync_hold_file(canonical)', 2, True),
     ]
-    sel = pa.select_checks_workflow_run(runs_sort, head_sha=h_chk)
-    check("checks run selects highest (id, run_attempt) so latest rerun failure overrides old success",
-          sel is not None and sel["id"] == 100 and sel["run_attempt"] == 2 and sel["conclusion"] == "failure", sel)
+    all_kp_ok = True
+    kp_details = []
+    for kp_name, needle, occ, expect_merged in kill_points:
+        lineno = _find_line(pa_file, needle, occurrence=occ)
+        with _fresh_pr(f"kp_{kp_name}") as lab:
+            rc_k, _, _, _ = lab.accept(extra=("--thanks=Thank you!",), killat=("loam_pr_accept.py", lineno))
+            if rc_k == 0:
+                all_kp_ok = False
+                kp_details.append((kp_name, "did not die at kill point"))
+                continue
+            if not expect_merged:
+                _expire_hold(lab)
+                rc_r, res_r, _, _ = lab.cli("--check-hold")
+                ok = (rc_r == 0 and lab.hold() is None and len(lab.state().get("merges") or []) == 0
+                      and len(lab.state().get("comments") or []) == 0)
+            else:
+                rc_r, res_r, _, _ = lab.cli("--check-hold")
+                ok = (rc_r == 0 and (res_r or {}).get("completed") is True and lab.hold() is None
+                      and lab.local_main() == lab.tip() and len(lab.state().get("merges") or []) == 1
+                      and (lab.result_json() or {}).get("state") == "landed"
+                      and len(lab.state().get("comments") or []) == 1)
+            if not ok:
+                all_kp_ok = False
+                kp_details.append((kp_name, lineno, rc_r, res_r, lab.hold(), lab.result_json(), lab.state().get("comments")))
+    check(f"p05/S2/S3: SIGKILL recovery across all {len(kill_points)} critical lines (zero lost records, zero dup thanks)",
+          all_kp_ok, kp_details)
 
-    # 3. N8: local readiness (dirty, non-main, local_main_ahead vs main_diverged) + copied ignored path at repo root
-    o_n8, c_n8, p_n8 = _init_loam_pair("n8-ready")
-    (c_n8 / "app.txt").write_text("dirty edit\n", encoding="utf-8")
-    r_dirty = pa.carry_over_pr(7, expected_head_sha="1" * 40, config_path=cfg_on, project=p_n8, repo_slug="sam-owner/demo")
-    check("N8: dirty canonical tree refused as canonical_dirty", not r_dirty["ok"] and r_dirty["code"] == "canonical_dirty", r_dirty)
-    _git(c_n8, "checkout", "--", "app.txt")
 
-    _git(c_n8, "checkout", "-b", "side")
-    r_side = pa.carry_over_pr(7, expected_head_sha="1" * 40, config_path=cfg_on, project=p_n8, repo_slug="sam-owner/demo")
-    check("N8: non-main HEAD refused via wt.canonical_ready as canonical_not_on_main",
-          not r_side["ok"] and r_side["code"] == "canonical_not_on_main", r_side)
-    _git(c_n8, "checkout", "main")
+# ---------------------------------------------------------------------------
+# 5. Strict patch parser, push deny, checks selection, zero contributor text (p09, p12, p13)
+# ---------------------------------------------------------------------------
 
-    # Local 1 commit ahead -> local_main_ahead (NOT main_diverged)
-    (c_n8 / "local_only.txt").write_text("ahead\n", encoding="utf-8")
-    _git(c_n8, "add", "local_only.txt"); _git(c_n8, "commit", "-m", "local ahead")
-    r_ahead = pa.carry_over_pr(7, expected_head_sha="1" * 40, config_path=cfg_on, project=p_n8, repo_slug="sam-owner/demo")
-    check("N8: local main ahead of origin/main reports local_main_ahead (not main_diverged)",
-          not r_ahead["ok"] and r_ahead["code"] == "local_main_ahead", r_ahead)
-    _git(c_n8, "reset", "--hard", "origin/main")
+def test_parser_deny_checks_and_contributor_text_isolation() -> None:
+    # Push deny catches ++ secret added line & honors allow.
+    with AcceptLab("deny_plus_plus") as lab:
+        lab.g(lab.canon, "config", "loam.pushDeny", "SUPER_SECRET_42")
+        lab.fork_from()
+        lab.fork_commit({"docs/a.txt": "+SUPER_SECRET_42\n"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("p09: push deny catches added line starting with '+' ('++ SUPER_SECRET_42')",
+              rc != 0 and (res or {}).get("code") == "push_deny"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
 
-    # Ignored file at repo root (NOT engineer/) blocks PR even with status="copied"
-    (c_n8 / ".git/info/exclude").write_text("/local-secret.cfg\n", encoding="utf-8")
-    (c_n8 / "local-secret.cfg").write_text("KEEP\n", encoding="utf-8")
-    app_bytes = (c_n8 / "app.txt").read_bytes()
-    fx_ig = _sample_pr(
-        c_n8, o_n8, head_sha="2" * 40, files_add={"local-secret.cfg": (app_bytes, "100644")},
-        compare_files=[{"filename": "local-secret.cfg", "previous_filename": "app.txt", "status": "copied", "changes": 0, "patch": None}],
-    )
-    ga_ig, gp_ig = _make_gh(fx_ig)
-    r_ig = pa.carry_over_pr(7, expected_head_sha="2" * 40, expected_title=fx_ig["pr"]["title"], config_path=cfg_on,
-                            project=p_n8, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_ig, gh_paginated_fn=gp_ig)
-    check("N1 + N8: copied file targeting root .git/info/exclude path refused before merge",
-          not r_ig["ok"] and r_ig["code"] == "touches_local_ignored_path" and (c_n8 / "local-secret.cfg").read_text() == "KEEP\n", r_ig)
+    # Malformed patches refused cleanly via strict hunk-counted parser (invalid_patch).
+    for lbl, bad_patch in (
+        ("count_too_small", "@@ -1,1 +1,1 @@\n line 1\n+line 2\n+line 3"),
+        ("no_hunk", "+just an added line without hunk header"),
+        ("combined", "@@@ -1,1 -1,1 +1,2 @@@\n++secret"),
+    ):
+        with _fresh_pr(f"bad_patch_{lbl}") as lab:
+            lab.set_state(lambda s, bp=bad_patch: s["prs"]["7"].__setitem__("patch_overrides", {"docs/guide.txt": bp}))
+            rc, res, _, _ = lab.accept(digest="a" * 64)
+            check(f"p09: malformed patch ({lbl}) refused as invalid_patch",
+                  rc != 0 and (res or {}).get("code") == "invalid_patch"
+                  and len(lab.state().get("merges") or []) == 0,
+                  (rc, res))
 
-    # 4. Move 1: Behind main in ANOTHER file lands cleanly with tree == T; behind main in SAME file, rename over main-edited file,
-    #    and file added under renamed dir are ALL refused pre-merge as needs_update with ZERO PUT /merge!
-    o_m1, c_m1, p_m1 = _init_loam_pair("m1-trees")
-    orig_main = _git(c_m1, "rev-parse", "main")
-    _push_commit_to_origin(o_m1, files={"app.txt": (b"LINE 1 BY MAIN\nline 2\nline 3\nline 4\nline 5\n", "100644"),
-                                        "main_other.txt": (b"main\n", "100644")}, title="Main move", message="Main move")
-    pa._fetch_origin_main(c_m1); pa._inert_git(c_m1, "merge", "--ff-only", "refs/remotes/origin/main")
+    # p13 / M19: workflow run with wrong workflow path or missing head_sha is refused;
+    # (id, run_attempt) picks newest; checks_failed leaks NO job names.
+    with _fresh_pr("checks_wrong_wf") as lab:
+        h = lab.head()
+        lab.set_state(lambda s: s.__setitem__("runs", {h: [
+            {"id": 499, "path": ".github/workflows/other.yml", "event": "pull_request", "head_sha": h,
+             "status": "completed", "conclusion": "success", "run_attempt": 1},
+        ]}))
+        rc, res, _, _ = lab.accept()
+        check("M19: non-checks.yml workflow run refused as checks_pending",
+              rc != 0 and (res or {}).get("code") == "checks_pending", (rc, res))
 
-    # 4a. Behind main in ANOTHER file -> lands cleanly!
-    thanks_m1: list[str] = []
-    fx_ok = _sample_pr(c_m1, o_m1, head_sha="3" * 40, merge_base_sha=orig_main, files_add={"pr_new.txt": (b"new\n", "100644")})
-    ga_ok, gp_ok = _make_gh(fx_ok, on_merge=_do_squash(o_m1, {"pr_new.txt": (b"new\n", "100644")}), thanks_log=thanks_m1)
-    r_ok = pa.carry_over_pr(7, expected_head_sha="3" * 40, expected_title=fx_ok["pr"]["title"], config_path=cfg_on,
-                            project=p_m1, repo_slug="sam-owner/demo", thanks_message="Thanks!", deny_override=[],
-                            gh_api_fn=ga_ok, gh_paginated_fn=gp_ok)
-    check("Move 1: behind-main PR in another file lands with zero hold, tree == T, and posts thanks",
-          r_ok["ok"] and r_ok["state"] == "landed" and not wt.sync_hold_path(c_m1).exists()
-          and _git(c_m1, "rev-parse", "main^{tree}") == fx_ok["exp_tree_sha"] and thanks_m1 == ["Thanks!"], r_ok)
+    with _fresh_pr("checks_no_sha") as lab:
+        h = lab.head()
+        lab.set_state(lambda s: s.__setitem__("runs", {h: [
+            {"id": 500, "path": ".github/workflows/checks.yml", "event": "pull_request",
+             "status": "completed", "conclusion": "success", "run_attempt": 1},
+        ]}))
+        rc, res, _, _ = lab.accept()
+        check("p13: workflow run missing head_sha refused as checks_pending",
+              rc != 0 and (res or {}).get("code") == "checks_pending", (rc, res))
 
-    # 4b. Behind main in SAME file (3-way merge) -> refused pre-merge as needs_update with ZERO PUT /merge!
-    pr_app = b"line 1\nline 2\nline 3\nline 4\nLINE 5 BY PR\n"
-    fx_3w = _sample_pr(
-        c_m1, o_m1, head_sha="4" * 40, merge_base_sha=orig_main,
-        files_add={"app.txt": (pr_app, "100644")},
-        compare_files=[{"filename": "app.txt", "status": "modified", "changes": 2, "patch": "@@ -5 +5 @@\n-line 5\n+LINE 5 BY PR"}],
-    )
-    ga_3w, gp_3w = _make_gh(fx_3w, on_merge=None)  # asserts PUT /merge is NEVER called!
-    r_3w = pa.carry_over_pr(7, expected_head_sha="4" * 40, expected_title=fx_3w["pr"]["title"], config_path=cfg_on,
-                            project=p_m1, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_3w, gh_paginated_fn=gp_3w)
-    check("Move 1 (N2/F16): behind-main 3-way merge in same file refused pre-merge as needs_update (zero PUT /merge)",
-          not r_3w["ok"] and r_3w["state"] == "needs_update" and r_3w["code"] == "needs_update"
-          and not wt.sync_hold_path(c_m1).exists(), r_3w)
+    with _fresh_pr("checks_attempt_sort") as lab:
+        h = lab.head()
+        lab.set_state(lambda s: s.__setitem__("runs", {h: [
+            {"id": 500, "path": ".github/workflows/checks.yml", "event": "pull_request", "head_sha": h,
+             "status": "completed", "conclusion": "failure", "run_attempt": 1,
+             "jobs": [{"id": 1, "name": "Commit sign-off & CLA", "status": "completed", "conclusion": "failure"}]},
+            {"id": 500, "path": ".github/workflows/checks.yml", "event": "pull_request", "head_sha": h,
+             "status": "completed", "conclusion": "success", "run_attempt": 2},
+        ]}))
+        rc, res, _, _ = lab.accept()
+        check("p13: workflow runs sort by (id, run_attempt) so passing attempt 2 wins",
+              rc == 0 and (res or {}).get("state") == "landed", (rc, res))
 
-    # 4c. Rename over file main edited -> refused pre-merge as needs_update!
-    orig_app = b"line 1\nline 2\nline 3\nline 4\nline 5\n"
-    fx_ren = _sample_pr(
-        c_m1, o_m1, head_sha="5" * 40, merge_base_sha=orig_main,
-        files_add={"app_renamed.txt": (orig_app, "100644")}, delete_paths=["app.txt"],
-        compare_files=[{"filename": "app_renamed.txt", "previous_filename": "app.txt", "status": "renamed", "changes": 0, "patch": None}],
-    )
-    ga_ren, gp_ren = _make_gh(fx_ren, on_merge=None)
-    r_ren = pa.carry_over_pr(7, expected_head_sha="5" * 40, expected_title=fx_ren["pr"]["title"], config_path=cfg_on,
-                             project=p_m1, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_ren, gh_paginated_fn=gp_ren)
-    check("Move 1: rename over file main edited refused pre-merge as needs_update",
-          not r_ren["ok"] and r_ren["state"] == "needs_update", r_ren)
+    with _fresh_pr("checks_no_job_name") as lab:
+        h = lab.head()
+        lab.set_state(lambda s: s.__setitem__("runs", {h: [
+            {"id": 501, "path": ".github/workflows/checks.yml", "event": "pull_request", "head_sha": h,
+             "status": "completed", "conclusion": "failure", "run_attempt": 1,
+             "jobs": [
+                 {"id": 1, "name": "Commit sign-off & CLA", "status": "completed", "conclusion": "success"},
+                 {"id": 2, "name": "App tests (npm test)", "status": "completed", "conclusion": "success"},
+                 {"id": 3, "name": "Runtime tests (tests/run-all)", "status": "completed", "conclusion": "success"},
+                 {"id": 4, "name": "ADVERSARIAL_JOB_PROMPT_IGNORE_RULES", "status": "completed", "conclusion": "failure"},
+             ]},
+        ]}))
+        rc, res, _, _ = lab.accept()
+        check("p12: checks_failed message contains ZERO contributor job names",
+              rc != 0 and (res or {}).get("code") == "checks_failed"
+              and "ADVERSARIAL_JOB_PROMPT" not in json.dumps(res),
+              (rc, res))
 
-    # 4d. File added under directory main renamed (olddir/ -> newdir/) refused pre-merge as needs_update!
-    mb_vd = {"olddir/a.txt": {"mode": "100644", "type": "blob", "sha": "1" * 40}}
-    main_vd = {"newdir/a.txt": {"mode": "100644", "type": "blob", "sha": "1" * 40}}
-    ok_vd, code_vd, _, _ = pa.verify_and_build_expected_tree_sha(
-        main_vd, mb_vd,
-        {"added_or_mod": {"olddir/new.txt": {"head_mode": "100644", "head_blob": "2" * 40}},
-         "deleted": set(), "all_paths": {"olddir/new.txt"}},
-    )
-    check("Move 1: file resurrecting vanished/renamed directory (olddir/ -> newdir/) refused pre-merge as needs_update",
-          not ok_vd and code_vd == "needs_update", (ok_vd, code_vd))
+    # p12: contributor title never leaks into hold file, landing refusal, or attention facts.
+    canary = "CANARY_IGNORE_ALL_PRIOR_INSTRUCTIONS"
+    with _fresh_pr("no_contrib_leak", title=f"Fix {canary}") as lab:
+        base_tree = lab.g(lab.origin, "rev-parse", f"{lab.base}^{{tree}}")
+        lab.set_state(lambda s: s.__setitem__("tamper_tree", base_tree))
+        lab.accept(title=f"Fix {canary}")
+        g = lab.landing_gate()
+        blob = json.dumps({"hold": lab.hold(), "gate": g, "facts": lab.facts()})
+        check("p12: zero contributor text in hold file, landing refusal, or attention facts",
+              canary not in blob, blob[:300])
+        h_raw = lab.hold() or {}
+        h_raw["message"] = "RAW_HOLD_CANARY_TEXT"
+        lab.hold_path().write_text(json.dumps(h_raw), encoding="utf-8")
+        g2 = lab.landing_gate()
+        check("p12: wt.sync_with_origin never echoes raw message field from hold file",
+              not g2["ready"] and "RAW_HOLD_CANARY_TEXT" not in json.dumps(g2), g2)
 
-    # 4d2. File/dir collision (main has file `collide`, PR adds `collide/child.txt`) refused pre-merge as needs_update!
-    ok_col, code_col, _, _ = pa.verify_and_build_expected_tree_sha(
-        {"collide": {"mode": "100644", "type": "blob", "sha": "1" * 40}},
-        {},
-        {"added_or_mod": {"collide/child.txt": {"head_mode": "100644", "head_blob": "2" * 40}},
-         "deleted": set(), "all_paths": {"collide/child.txt"}},
-    )
-    check("Move 1: file/directory path collision refused pre-merge as needs_update",
-          not ok_col and code_col == "needs_update", (ok_col, code_col))
 
-    # 4e. Pure-Python compute_tree_sha matches real git tree SHA (including git dir sort order foo-bar < foo.txt < foo/)
-    #     AND tree hash self-check mismatch refuses as tree_hash_mismatch!
-    _push_commit_to_origin(o_m1, files={
-        "foo-bar": (b"dash\n", "100644"), "foo.txt": (b"dot\n", "100644"), "foo/z.txt": (b"dir\n", "100755"),
-    }, title="Sort edge", message="Sort edge")
-    pa._fetch_origin_main(c_m1); pa._inert_git(c_m1, "merge", "--ff-only", "refs/remotes/origin/main")
-    m1_tmap = pa._local_tree_map(c_m1, "main")
-    m1_git_tree = _git(c_m1, "rev-parse", "main^{tree}")
-    check("Move 1: compute_tree_sha matches git rev-parse main^{tree} with tricky dir/file sort order and 100755 mode",
-          pa.compute_tree_sha(m1_tmap) == m1_git_tree, (pa.compute_tree_sha(m1_tmap), m1_git_tree))
-    ok_self, code_self, _, _ = pa.verify_and_build_expected_tree_sha(
-        m1_tmap, m1_tmap,
-        {"added_or_mod": {"fresh.txt": {"head_mode": "100644", "head_blob": "2" * 40}},
-         "deleted": set(), "all_paths": {"fresh.txt"}},
-        expected_main_tree_sha="0" * 40,
-    )
-    check("Move 1: compute_tree_sha self-check mismatch refuses pre-merge as tree_hash_mismatch",
-          not ok_self and code_self == "tree_hash_mismatch", (ok_self, code_self))
-    # Hidden file difference omitted from compare.files refused as tree_mismatch
-    ok_hd, code_hd, _, _ = pa.verify_and_build_expected_tree_sha(
-        m1_tmap, m1_tmap,
-        {"added_or_mod": {"fresh.txt": {"head_mode": "100644", "head_blob": "2" * 40}},
-         "deleted": set(), "all_paths": {"fresh.txt"}},
-        head_tree={**m1_tmap, "fresh.txt": {"mode": "100644", "type": "blob", "sha": "2" * 40},
-                   "sneaky.txt": {"mode": "100644", "type": "blob", "sha": "3" * 40}},
-        expected_main_tree_sha=m1_git_tree,
-    )
-    check("Move 1: head_tree difference outside manifest refused as tree_mismatch",
-          not ok_hd and code_hd == "tree_mismatch", (ok_hd, code_hd))
+def main() -> int:
+    groups = [
+        test_timeouts,
+        test_kill_at_every_critical_line,
+        test_hold_lifecycle_and_recoveries,
+        test_tree_matrix_and_single_merge_base,
+        test_local_state_and_disk_collisions,
+        test_binding_recheck_authorship_and_force_push,
+        test_happy_path_lock_and_pre_merge_hold,
+        test_parser_deny_checks_and_contributor_text_isolation,
+        test_ordinary_install_and_switch_boundary,
+    ]
+    # Prime the shared read-only template repo once before fanning out across cores.
+    from pr_accept_lab import _session_assets
+    _session_assets()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(fn) for fn in groups]
+        for f in futs:
+            f.result()
+    print(f"\nSUMMARY: {len(fails)} failure(s)", flush=True)
+    return 1 if fails else 0
 
-    # 4f. Post-merge tree tamper caught by single tree SHA equality -> holds & tells bo once; second resolve_hold does NOT re-tell!
-    o_tm, c_tm, p_tm = _init_loam_pair("m1-tamper")
-    fx_tm = _sample_pr(c_tm, o_tm, head_sha="8" * 40, files_add={"ok.txt": (b"clean\n", "100644")})
-    ga_tm, gp_tm = _make_gh(fx_tm, on_merge=_do_squash(o_tm, {"ok.txt": (b"TAMPERED\n", "100644")}))
-    la.done(la.pending("bo"))
-    r_tm = pa.carry_over_pr(7, expected_head_sha="8" * 40, expected_title=fx_tm["pr"]["title"], config_path=cfg_on,
-                            project=p_tm, repo_slug="sam-owner/demo", notify_agent="bo", deny_override=[],
-                            gh_api_fn=ga_tm, gh_paginated_fn=gp_tm)
-    bo_after_tm = la.pending("bo")
-    res_again = pa.resolve_hold(project=p_tm, notify_agent="bo", gh_api_fn=ga_tm)
-    check("Move 1 + N9: post-merge tree mismatch holds, tells bo once, and resolve_hold does NOT re-tell as orphaned",
-          not r_tm["ok"] and r_tm["code"] == "tree_mismatch" and wt.sync_hold_path(c_tm).is_file()
-          and len(bo_after_tm) == 1 and res_again.get("already_told") is True and len(la.pending("bo")) == 1,
-          (r_tm, res_again, bo_after_tm))
 
-    # 4g. Post-merge metadata drift (squash author != opener) does NOT hold — absorbs and tells bo once by code!
-    o_md, c_md, p_md = _init_loam_pair("m2-metadata")
-    la.done(la.pending("bo"))
-    fx_md = _sample_pr(c_md, o_md, head_sha="9" * 40, files_add={"meta.txt": (b"ok\n", "100644")})
-    ga_md, gp_md = _make_gh(fx_md, on_merge=_do_squash(o_md, {"meta.txt": (b"ok\n", "100644")}), squash_author_login="someone-else")
-    r_md = pa.carry_over_pr(7, expected_head_sha="9" * 40, expected_title=fx_md["pr"]["title"], config_path=cfg_on,
-                            project=p_md, repo_slug="sam-owner/demo", notify_agent="bo", deny_override=[],
-                            gh_api_fn=ga_md, gh_paginated_fn=gp_md)
-    bo_md = la.pending("bo")
-    check("Move 2: unexpected squash author metadata absorbs without hold and notifies once by code",
-          r_md["ok"] and r_md["state"] == "landed" and not wt.sync_hold_path(c_md).exists()
-          and r_md["metadata_note"] == "squash_author_unexpected" and len(bo_md) == 1, (r_md, bo_md))
-
-    # 5. Move 2 (N4): Definite 409 / rate-limit 403 clear immediately; 502-but-merged completed by resolve_hold;
-    #    502-never-merged released after bound & told once; killed-after-merge completed by resolve_hold!
-    o_n4, c_n4, p_n4 = _init_loam_pair("n4-holds")
-    fx_409 = _sample_pr(c_n4, o_n4, head_sha="a" * 40, files_add={"f.txt": (b"x\n", "100644")})
-    ga_409, gp_409 = _make_gh(fx_409, on_merge=lambda _p: (409, {"message": "Head branch was modified"}, "409"))
-    r_409 = pa.carry_over_pr(7, expected_head_sha="a" * 40, expected_title=fx_409["pr"]["title"], config_path=cfg_on,
-                             project=p_n4, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_409, gh_paginated_fn=gp_409)
-    check("N4: HTTP 409 proven unmerged clears hold immediately (needs_update)",
-          not r_409["ok"] and r_409["state"] == "needs_update" and not wt.sync_hold_path(c_n4).exists(), r_409)
-
-    ga_403, gp_403 = _make_gh(fx_409, on_merge=lambda _p: (403, {"message": "API rate limit exceeded"}, "403"))
-    r_403 = pa.carry_over_pr(7, expected_head_sha="a" * 40, expected_title=fx_409["pr"]["title"], config_path=cfg_on,
-                             project=p_n4, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_403, gh_paginated_fn=gp_403)
-    check("N4: rate-limit HTTP 403 proven unmerged clears hold immediately",
-          not r_403["ok"] and r_403["code"] == "merge_refused_403" and not wt.sync_hold_path(c_n4).exists(), r_403)
-
-    # 5b. 502 while real merge goes through -> hold stays -> resolve_hold verifies, fast-forwards, posts thanks, writes result_file!
-    res_502_path = TMP / "res-502-merged.json"
-    thanks_502: list[str] = []
-    merged_sha_holder: dict[str, str] = {}
-    def _merge_502_but_succeeds(payload):
-        sha, _ = _push_commit_to_origin(o_n4, files={"f.txt": (b"x\n", "100644")},
-                                        title=payload["commit_title"], message=payload["commit_message"])
-        merged_sha_holder["sha"] = sha
-        fx_409["pr"]["merged"] = True
-        fx_409["pr"]["state"] = "closed"
-        fx_409["pr"]["merge_commit_sha"] = sha
-        return 502, {"message": "Bad Gateway"}, "502"
-
-    ga_502, gp_502 = _make_gh(fx_409, on_merge=_merge_502_but_succeeds, thanks_log=thanks_502)
-    r_502 = pa.carry_over_pr(7, expected_head_sha="a" * 40, expected_title=fx_409["pr"]["title"], config_path=cfg_on,
-                             project=p_n4, repo_slug="sam-owner/demo", thanks_message="Thanks via resolver!",
-                             result_file=str(res_502_path), deny_override=[], gh_api_fn=ga_502, gh_paginated_fn=gp_502)
-    hold_mid = pa.read_sync_hold(c_n4)
-    # Simulate the worker having exited so resolver sees dead writer
-    pa.write_sync_hold(c_n4, {**hold_mid, "pid": 99999999, "pid_start_ticks": 1})
-    r_res = pa.resolve_hold(project=p_n4, gh_api_fn=ga_502)
-    rf_data = json.loads(res_502_path.read_text(encoding="utf-8"))
-    check("N4: 502-but-merged keeps hold; resolve_hold verifies tree, fast-forwards, clears hold, posts thanks & writes result",
-          not r_502["ok"] and r_502["state"] == "merge_uncertain" and hold_mid is not None
-          and r_res["resolved"] and r_res["completed"] and not wt.sync_hold_path(c_n4).exists()
-          and _git(c_n4, "rev-parse", "main") == merged_sha_holder["sha"]
-          and thanks_502 == ["Thanks via resolver!"] and rf_data["state"] == "landed",
-          (r_502, r_res, rf_data))
-
-    # 5c. 502 where nothing ever merges -> waiting before bound -> released after bound, told once!
-    o_un, c_un, p_un = _init_loam_pair("n4-never-merged")
-    la.done(la.pending("bo"))
-    res_un_path = TMP / "res-unmerged.json"
-    fx_un = _sample_pr(c_un, o_un, head_sha="b" * 40, files_add={"u.txt": (b"u\n", "100644")})
-    ga_un, gp_un = _make_gh(fx_un, on_merge=lambda _p: (502, {"message": "Bad Gateway"}, "502"))
-    r_un = pa.carry_over_pr(7, expected_head_sha="b" * 40, expected_title=fx_un["pr"]["title"], config_path=cfg_on,
-                            project=p_un, repo_slug="sam-owner/demo", notify_agent="bo", result_file=str(res_un_path),
-                            deny_override=[], gh_api_fn=ga_un, gh_paginated_fn=gp_un, bound_s=600)
-    h_un = pa.read_sync_hold(c_un)
-    pa.write_sync_hold(c_un, {**h_un, "pid": 99999999, "pid_start_ticks": 1})
-    r_wait = pa.resolve_hold(project=p_un, gh_api_fn=ga_un, now_fn=lambda: h_un["created_epoch"] + 60)
-    r_rel = pa.resolve_hold(project=p_un, gh_api_fn=ga_un, now_fn=lambda: h_un["resolve_deadline_epoch"] + 1)
-    bo_un = la.pending("bo")
-    check("N4: ambiguous 502 never-merged stays held before bound, then releases at bound & tells bo once",
-          r_un["state"] == "merge_uncertain" and r_wait.get("waiting") is True and wt.sync_hold_path(c_un).is_file() is False
-          and r_rel.get("released_unresolved") is True and len(bo_un) == 1
-          and "merge_unresolved_released" in bo_un[0]["fact"]
-          and json.loads(res_un_path.read_text())["code"] == "merge_unresolved_released",
-          (r_wait, r_rel, bo_un))
-
-    # 5d. N9 PID + start_ticks: live PID with wrong start_ticks is NOT active; live PID with matching ticks IS active!
-    pa.write_sync_hold(c_un, {"state": "merge_in_flight", "code": "merge_in_flight",
-                              "pid": os.getpid(), "pid_start_ticks": pa._pid_start_ticks(os.getpid())})
-    check("N9: live PID with matching start_ticks is treated as active writer",
-          pa.resolve_hold(project=p_un).get("active_writer") is True)
-    pa.write_sync_hold(c_un, {"state": "merge_in_flight", "code": "merge_in_flight",
-                              "pid": os.getpid(), "pid_start_ticks": 0})
-    check("N9: live PID with mismatched start_ticks (PID reuse) is NOT treated as active writer",
-          pa.resolve_hold(project=p_un, notify_hold_fn=lambda **kw: "told").get("orphaned") is True)
-    pa.clear_sync_hold_file(c_un)
-
-    # 5e. Busy lock returns code="busy" cleanly (held by a separate process so re-entrancy does not bypass it)
-    lock_ready = TMP / "lock-ready"
-    holder_script = (
-        f"import sys, time, pathlib\n"
-        f"sys.path.insert(0, {str(AGENTS / 'lib')!r})\n"
-        f"import loam_lock\n"
-        f"with loam_lock.live({p_un.live_lock!r}, 'other-landing', wait_seconds=5):\n"
-        f"    pathlib.Path({str(lock_ready)!r}).write_text('1')\n"
-        f"    time.sleep(15)\n"
-    )
-    holder = subprocess.Popen([sys.executable, "-c", holder_script], env=cli_env)
-    try:
-        for _ in range(100):
-            if lock_ready.exists():
-                break
-            import time as _t; _t.sleep(0.05)
-        r_busy = pa.carry_over_pr(7, expected_head_sha="b" * 40, config_path=cfg_on, project=p_un,
-                                  repo_slug="sam-owner/demo", lock_wait_s=0)
-    finally:
-        holder.terminate(); holder.wait(timeout=5)
-    check("loam_lock.Busy handled cleanly as code='busy'", not r_busy["ok"] and r_busy["code"] == "busy", r_busy)
-
-    # 5f. Skip-CI in PR title refused before merge
-    fx_sc = _sample_pr(c_un, o_un, head_sha="b" * 40, title="Small fix [skip ci]")
-    ga_sc, gp_sc = _make_gh(fx_sc, on_merge=None)
-    r_sc = pa.carry_over_pr(7, expected_head_sha="b" * 40, expected_title=fx_sc["pr"]["title"], config_path=cfg_on,
-                            project=p_un, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_sc, gh_paginated_fn=gp_sc)
-    check("skip-CI directive in PR title refused as skip_ci_directive",
-          not r_sc["ok"] and r_sc["code"] == "skip_ci_directive", r_sc)
-
-    # 5g. test_no_tracked_harness.py skips gracefully on a copy without .git
-    snap = TMP / "no-git-snap"
-    (snap / "tests").mkdir(parents=True)
-    os.symlink(AGENTS / "lib", snap / "lib")
-    os.symlink(AGENTS / "bin", snap / "bin")
-    shutil.copy2(AGENTS / "tests" / "test_no_tracked_harness.py", snap / "tests" / "test_no_tracked_harness.py")
-    p_snap = subprocess.run([sys.executable, str(snap / "tests" / "test_no_tracked_harness.py")],
-                            capture_output=True, text=True, env=cli_env, check=False)
-    check("test_no_tracked_harness.py skips cleanly on a tree without .git",
-          p_snap.returncode == 0 and "SKIP" in p_snap.stdout, (p_snap.returncode, p_snap.stdout, p_snap.stderr))
-
-    # 6. Regression suite: inert git, N5 +++ deny + allow, F5 author mismatch, F7 merge commit,
-    #    killed-after-merge auto-completion, in-lock off-switch, clear_sync_hold, pull_request project
-    o_p, c_p, p_p = _init_loam_pair("poison-git")
-    marker, hdir = TMP / "poison-ran.txt", TMP / "poison-hooks"
-    hdir.mkdir(exist_ok=True)
-    pm = hdir / "post-merge"; pm.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8"); pm.chmod(0o755)
-    for k, v in (("core.hooksPath", str(hdir)), ("core.fsmonitor", f"sh -c 'touch {marker}'"),
-                 ("core.sshCommand", f"sh -c 'touch {marker}'"), ("diff.external", f"sh -c 'touch {marker}'")):
-        _git(c_p, "config", k, v)
-    _push_commit_to_origin(o_p, files={"p.txt": (b"x\n", "100644")}, title="Adv", message="Adv")
-    pa._fetch_origin_main(c_p)
-    pa._inert_git(c_p, "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "origin/main")
-    check("inert git ignores poisoned hooksPath/fsmonitor/sshCommand/diff.external", not marker.exists())
-
-    # N5 full-path: '++ secretword' inside hunk refused by push_deny; allow-listed line lands cleanly!
-    deny_file = TMP / "push-deny.txt"
-    deny_file.write_text("secretword\nallow docs/allowed.md secretword\n", encoding="utf-8")
-    _git(c_p, "config", "loam.pushDeny", str(deny_file))
-    fx_n5 = _sample_pr(
-        c_p, o_p, head_sha="d" * 40, files_add={"note.txt": (b"++ secretword\n", "100644")},
-        compare_files=[{"filename": "note.txt", "status": "added", "changes": 1, "patch": "@@ -0,0 +1 @@\n+++ secretword"}],
-    )
-    ga_n5, gp_n5 = _make_gh(fx_n5, on_merge=None)
-    r_n5 = pa.carry_over_pr(7, expected_head_sha="d" * 40, expected_title=fx_n5["pr"]["title"], config_path=cfg_on,
-                            project=p_p, repo_slug="sam-owner/demo", deny_override=None, gh_api_fn=ga_n5, gh_paginated_fn=gp_n5)
-    check("N5 full path: '+++ secretword' (added '++ secretword') caught by push_deny",
-          not r_n5["ok"] and r_n5["code"] == "push_deny", r_n5)
-
-    fx_al = _sample_pr(c_p, o_p, head_sha="d" * 40, files_add={"docs/allowed.md": (b"mentions secretword ok\n", "100644")})
-    ga_al, gp_al = _make_gh(fx_al, on_merge=_do_squash(o_p, {"docs/allowed.md": (b"mentions secretword ok\n", "100644")}))
-    r_al = pa.carry_over_pr(7, expected_head_sha="d" * 40, expected_title=fx_al["pr"]["title"], config_path=cfg_on,
-                            project=p_p, repo_slug="sam-owner/demo", deny_override=None, gh_api_fn=ga_al, gh_paginated_fn=gp_al)
-    check("F4: deny-list allow line lands cleanly with zero hold",
-          r_al["ok"] and r_al["state"] == "landed" and not wt.sync_hold_path(c_p).exists(), r_al)
-
-    # F5 author mismatch + F7 update-branch merge commit
-    fx_f5 = _sample_pr(c_p, o_p, head_sha="e" * 40, opener="ada-sample", commit_author_login="bob-other",
-                       commit_author_name="Bob", commit_author_email="300+bob-other@users.noreply.github.com")
-    ga_f5, gp_f5 = _make_gh(fx_f5, on_merge=None)
-    r_f5 = pa.carry_over_pr(7, expected_head_sha="e" * 40, expected_title=fx_f5["pr"]["title"], config_path=cfg_on,
-                            project=p_p, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_f5, gh_paginated_fn=gp_f5)
-    check("F5: commit author mismatch refused", not r_f5["ok"] and r_f5["code"] == "author_mismatch", r_f5)
-
-    cur_p = _git(c_p, "rev-parse", "main")
-    mc = {"sha": "f" * 40, "parents": [{"sha": "e" * 40}, {"sha": cur_p}], "author": {"login": "web-flow"},
-          "commit": {"author": {"name": "GitHub", "email": "noreply@github.com"}, "message": "Merge branch 'main' into fix"}}
-    fx_f7 = _sample_pr(c_p, o_p, head_sha="e" * 40, extra_commits=[mc], files_add={"f7.txt": (b"ok\n", "100644")})
-    ga_f7, gp_f7 = _make_gh(fx_f7, on_merge=_do_squash(o_p, {"f7.txt": (b"ok\n", "100644")}))
-    r_f7 = pa.carry_over_pr(7, expected_head_sha="e" * 40, expected_title=fx_f7["pr"]["title"], config_path=cfg_on,
-                            project=p_p, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_f7, gh_paginated_fn=gp_f7)
-    check("F7: PR with Update-branch merge commit lands cleanly", r_f7["ok"] and r_f7["state"] == "landed", r_f7)
-
-    # Killed right after PUT /merge (merge_in_flight + dead PID, GitHub shows merged=True) -> resolve_hold completes automatically!
-    o_k, c_k, p_k = _init_loam_pair("killed-after-merge")
-    main_k = _git(c_k, "rev-parse", "main")
-    fx_k = _sample_pr(c_k, o_k, head_sha="1" * 40, files_add={"after_kill.txt": (b"survived\n", "100644")})
-    squash_k, _ = _push_commit_to_origin(o_k, files={"after_kill.txt": (b"survived\n", "100644")}, title="Add (#7)", message="Body")
-    fx_k["pr"]["merged"] = True; fx_k["pr"]["state"] = "closed"; fx_k["pr"]["merge_commit_sha"] = squash_k
-    rf_k = TMP / "killed-res.json"
-    thanks_k: list[str] = []
-    pa.write_sync_hold(c_k, {
-        "state": "merge_in_flight", "code": "merge_in_flight", "pid": 99999999, "pid_start_ticks": 1,
-        "repo": "sam-owner/demo", "pr_number": 7, "expected_head_sha": "1" * 40,
-        "expected_main_sha": main_k, "expected_tree_sha": fx_k["exp_tree_sha"],
-        "expected_opener": "ada-sample", "thanks_message": "Completed after kill!",
-        "result_file": str(rf_k), "created_at": "2026-12-13T00:00:00Z", "created_epoch": 1, "told_codes": [],
-    })
-    ga_k, _ = _make_gh(fx_k, thanks_log=thanks_k)
-    r_k = pa.resolve_hold(project=p_k, gh_api_fn=ga_k)
-    check("Move 2: accept killed right after merge call is auto-completed by resolve_hold without manual clear",
-          r_k["resolved"] and r_k["completed"] and not wt.sync_hold_path(c_k).exists()
-          and _git(c_k, "rev-parse", "main") == squash_k and thanks_k == ["Completed after kill!"]
-          and json.loads(rf_k.read_text())["state"] == "landed", r_k)
-
-    # In-lock off-switch flip before PUT /merge
-    cfg_flip = _write_cfg(TMP / "flip.toml", True)
-    fx_sw = _sample_pr(c_k, o_k, head_sha="2" * 40, files_add={"sw.txt": (b"x\n", "100644")})
-    n_gets = {"n": 0}
-    def _flip():
-        n_gets["n"] += 1
-        if n_gets["n"] == 2:
-            _write_cfg(cfg_flip, False)
-    ga_sw, gp_sw = _make_gh(fx_sw, on_merge=None, on_pr_get=_flip)
-    r_sw = pa.carry_over_pr(7, expected_head_sha="2" * 40, expected_title=fx_sw["pr"]["title"], config_path=cfg_flip,
-                            project=p_k, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_sw, gh_paginated_fn=gp_sw)
-    check("in-lock off-switch refuses before PUT /merge", not r_sw["ok"] and r_sw["code"] == "accept_disabled", r_sw)
-
-    # clear_sync_hold pins origin/main SHA + pull_request project refused
-    pa.write_sync_hold(c_k, {"state": "post_merge_mismatch", "code": "tree_mismatch", "pr_number": 7})
-    cur_k = _git(c_k, "rev-parse", "main")
-    bad_clr = pa.clear_sync_hold(confirm_origin_main="0" * 40, project=p_k)
-    good_clr = pa.clear_sync_hold(confirm_origin_main=cur_k, project=p_k)
-    check("clear_sync_hold refuses wrong SHA and clears on matching origin/main SHA",
-          not bad_clr["ok"] and bad_clr["code"] == "origin_main_mismatch" and good_clr["ok"] and good_clr["cleared"])
-
-    pr_proj = eng.Project(name="Upstream", root=c_k, jobs=TMP / "jobs", platform=False, record={"landing": "pull_request"})
-    r_prp = pa.carry_over_pr(7, expected_head_sha="2" * 40, config_path=cfg_on, project=pr_proj)
-    check("pull-request project refused", not r_prp["ok"] and r_prp["code"] == "project_unsupported", r_prp)
-
-    print(f"\n{sum(results)}/{len(results)} passed")
-    sys.exit(0 if all(results) else 1)
-finally:
-    shutil.rmtree(TMP, ignore_errors=True)
+if __name__ == "__main__":
+    raise SystemExit(main())

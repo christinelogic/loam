@@ -197,57 +197,83 @@ foreign-authored commit and the push gate keeps zero carve-outs:
   pinned strictly to GitHub Actions workflow `.github/workflows/checks.yml` on a
   `pull_request` run for the exact pinned `--head-sha` (`Commit sign-off & CLA`,
   `App tests (npm test)`, and `Runtime tests (tests/run-all)`).
-- **Simple pre-merge refusals & no three-way merges:** Any pull request
-  targeting a branch other than `main`, any pull-request project (`--project`),
-  or any pull request that touches `.github/`, `.gitattributes`, `.gitignore`,
-  a symlink (`120000`), a submodule (`160000`), any per-install harness or
-  locally ignored/untracked path in the canonical checkout (including `copied`
-  entries), a binary (even with `changes == 0`), truncated, or oversized diff,
-  a changed, hidden-Unicode, or skip-CI PR title (`--expected-title`), a
-  non-opener GitHub commit author, or missing/mismatched DCO+CLA (skipping
-  merge commits via one shared rule in `lib/loam_pr_terms.py`) is refused
-  before merge. Before calling GitHub's merge API, `bin/loam-accept-pr` reads
-  the local `expected_main` tree via inert `git ls-tree -r -z`, checks that
-  `main` touched neither any PR path nor any parent directory of PR files (and
-  that `head_tree` vs `merge_base` has no changes outside the manifest),
-  self-checks its pure-Python tree hash against `expected_main^{tree}`, and
-  deterministically computes the exact expected post-squash tree SHA-1 `T`
-  (without depending on GitHub's asynchronously cached `merge_commit_sha`,
-  which can lag `main` for 45+ seconds after a merge). Any three-way merge in
-  the same file, rename over a `main`-edited file, file/directory collision, or
-  file resurrecting a renamed/deleted directory is refused pre-merge as
-  `state="needs_update"` with nothing merged and no hold.
+- **Simple pre-merge refusals, single merge base, & no three-way merges:** Any pull
+  request targeting a branch other than `main`, any pull-request project (`--project`),
+  or any pull request that touches `.github/`, `.gitattributes`, `.gitignore`, a
+  symlink (`120000`), a submodule (`160000`), a non-UTF-8 (`U+FFFD`) filename, a
+  file-to-directory or directory-to-file kind swap (`path_kind_change`, refused
+  identically by plugin and engine), any per-install harness, locally ignored, or
+  colliding disk path in the canonical checkout (existing untracked file, existing
+  directory where a file is created, or non-directory parent), a binary (even with
+  `changes == 0`), truncated, >250-commit, or oversized diff, a malformed patch, a
+  changed, hidden-Unicode, or skip-CI PR title (`--expected-title`), a non-opener
+  GitHub commit author, or missing/mismatched DCO+CLA (skipping merge commits via
+  one shared rule in `lib/loam_pr_terms.py`) is refused before merge. Before calling
+  GitHub's merge API, `bin/loam-accept-pr` refreshes the canonical index stat cache
+  (`git update-index -q --refresh`) before checking tracked cleanliness, proves
+  `merge_base` is the unique merge base of `expected_main` and `expected_head_sha`
+  (complete PR commit list `<= 250`, `merge_base` ancestor of `expected_main`, every
+  PR commit parent either inside the PR or an ancestor of `merge_base` — refusing
+  criss-cross two-merge-base histories as `needs_update`), reads the local
+  `expected_main` tree via inert `git ls-tree -r -z`, checks that `main` touched
+  neither any PR path nor any parent directory of PR files (and that `head_tree` vs
+  `merge_base` has no changes outside the manifest), self-checks its pure-Python
+  tree hash against `expected_main^{tree}`, and deterministically computes the exact
+  expected post-squash tree SHA-1 `T`. Any three-way merge in the same file, rename
+  over a `main`-edited file, file/directory collision, or file resurrecting a
+  renamed/deleted directory is refused pre-merge as `state="needs_update"` with
+  nothing merged and no hold.
 - **One squash commit on GitHub:** Under the live lock (using
   `lib/loam_worktree.canonical(project)` for the repository root and
   `canonical_ready` for local cleanliness/readiness), after verifying pinned
   `base.ref == "main"`, pinned `head.sha`, bound `--expected-title`, non-empty
-  `--diff-sha256`, pinned GitHub Actions checks (newest run by `(id, run_attempt)`
-  on `.github/workflows/checks.yml`), opener authorship + DCO+CLA against
-  `main:CLA.md`, and `loam.pushDeny` (hunk-counted LF-only parser honoring
-  `allow` lines once, before merge), `bin/loam-accept-pr` calls
-  `PUT /repos/<repo>/pulls/<n>/merge` with `merge_method: "squash"`,
-  `sha: head_sha`, bound `commit_title`, and verbatim verified DCO+CLA trailers.
-- **Write-ahead sync hold journal & self-finishing resolver:** Before calling
-  GitHub's merge API, `bin/loam-accept-pr` writes and fsyncs
-  `.git/loam-sync-hold.json` in the real gitdir (`wt.sync_hold_path`, never in
-  a working tree; `state="merge_in_flight"`, recording `pid` and Linux
-  `/proc/<pid>/stat` start ticks, zero contributor text). After merge, inert
-  git plumbing fetches `origin/main` and checks exact tree equality:
-  `origin/main == merge_sha`, sole parent `expected_main`, and
-  `merge_sha^{tree} == expected_tree_sha`, then fast-forwards with
-  `git merge --ff-only --no-overwrite-ignore` (also used by ordinary
-  `lib/loam_worktree.sync_with_origin`). Unexpected GitHub-written squash
-  metadata notifies by code without holding. Definite refusals (405/409/422
-  and rate-limit 403 proven unmerged) clear immediately; ambiguous answers
-  (5xx/timeout/transport) or killed writers stay held and are finished by
-  `resolve_hold()` (run on the 5-minute `loam_results.kick_all()` sweep, which
-  is a single `stat()` with zero network I/O when no hold stands): if GitHub
-  shows the PR merged it runs the same tree verification, fast-forward, thanks,
-  and `--result-file` completion; if unmerged it waits up to 10 minutes
-  (`AMBIGUOUS_HOLD_BOUND_S = 600`) before releasing and alerting once by code
-  (`merge_unresolved_released`). Terminal mismatches keep the hold standing,
-  block ordinary landings via `wt.sync_with_origin` (with sanitized code/PR
-  number only), and wait for `--inspect-hold` / `--clear-hold --confirm-origin-main <sha>`.
+  `--diff-sha256`, pinned GitHub Actions checks (exact non-empty `head_sha`, newest
+  run by `(id, run_attempt)` on `.github/workflows/checks.yml`, job-name-free
+  `checks_failed` message), opener authorship + DCO+CLA against `main:CLA.md`, and
+  `loam.pushDeny` (strict hunk-counted LF-only parser honoring `allow` lines once,
+  before merge), `bin/loam-accept-pr` calls `PUT /repos/<repo>/pulls/<n>/merge`
+  with `merge_method: "squash"`, `sha: head_sha`, bound `commit_title`, and verbatim
+  verified DCO+CLA trailers.
+- **One idempotent settle function & hold cleared last:** Before calling GitHub's
+  merge API, `bin/loam-accept-pr` writes and fsyncs `.git/loam-sync-hold.json` in
+  the real gitdir (`wt.sync_hold_path`, never in a working tree;
+  `state="merge_in_flight"`, recording `pid` and Linux `/proc/<pid>/stat` start
+  ticks, zero contributor text). Direct accept and the 5-minute sweep
+  (`resolve_hold()`, run by `loam_results.kick_all()` whenever online regardless of
+  `kicks_enabled()`, costing a single `stat()` with zero network I/O when clear)
+  both run the same idempotent `_settle_hold_locked()` in fixed order: fetch and
+  verify `origin/main` tip (sole parent `expected_main`, `tree == T`, resilient to
+  stale `pr.merge_commit_sha`) -> fast-forward with
+  `git merge --ff-only --no-overwrite-ignore` -> metadata check (code-only note on
+  mismatch, never holds) -> bounded thanks (`15 s` timeout, checks existing PR
+  comments on retry so thanks is never posted twice, records `comment_error` if
+  uncertain) -> write `--result-file` -> clear `.git/loam-sync-hold.json` last.
+  Only a wrong parent or tree on this PR's merge commit (`post_merge_mismatch`) or
+  `ff_failed` is terminal; transient fetch failure, git replica lag, unreachable
+  GitHub, or stale `merge_commit_sha` keep the hold resolving (`merge_uncertain`)
+  and retry cleanly. Notification codes are recorded in `told_codes` only after
+  `loam_attention.tell` succeeds (`told`/`repeat`). Any `4xx` merge response
+  confirmed unmerged clears the hold immediately: only `mergeable=false`/`dirty`
+  reports `"Loam changed in the same place"`, `"Base branch was modified"` retries
+  cleanly inside the lock before returning `merge_retryable`, and all other `4xx`
+  refusals return `merge_refused_<status>`. Ambiguous `5xx`/timeout/transport
+  answers stay held up to 10 minutes (`AMBIGUOUS_HOLD_BOUND_S = 600`) before
+  releasing once (`merge_unresolved_released`). As a backstop if GitHub ever
+  completes a merge after an ambiguous hold was released, `wt.sync_with_origin` on
+  a maintainer checkout emits one `remote_ff_unverified` attention alert naming the
+  fast-forwarded SHA range (`local..remote`). `wt.sync_with_origin` uses two
+  sanitized refusal messages when a hold stands: a resolving hold tells landings
+  to wait and not remove the file; a terminal hold points to
+  `bin/loam-accept-pr --clear-hold --confirm-origin-main <sha>` (never advising
+  manual file deletion).
+- **Local-process trust boundary:** Any local process running as the install user
+  already shares the reading agent's local filesystem and loopback access; the
+  security boundary on Accept, Ask-changes, and Decline is the owner's live
+  Authelia session plus the root-owned `/etc/loam/loam.toml` switch. Plugin strips
+  are derived from live GitHub `merged` state together with the sync hold and job
+  files, so a forged local result file never renders as landed while GitHub shows
+  the pull request unmerged, and a dead detached worker is detected while the
+  plugin server is still up.
 - **Zero impact on ordinary installs:** No grant files, no wall changes, and no
   push-gate carve-outs exist. With `[feedback] accept_enabled` off, ordinary
   installs run only the `stat()` check for `.git/loam-sync-hold.json` and the

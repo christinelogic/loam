@@ -1573,7 +1573,7 @@ def sync_hold_path(repo: Path) -> Path | None:
     and removed only after verification and fast-forward succeed. Resolves
     `.git` gitdir pointer files too, and NEVER returns a working-tree path."""
     git_entry = repo / ".git"
-    if git_entry.is_dir():
+    if git_entry.is_dir() and (git_entry / "HEAD").is_file():
         return git_entry / "loam-sync-hold.json"
     if git_entry.is_file():
         try:
@@ -1582,7 +1582,7 @@ def sync_hold_path(repo: Path) -> Path | None:
                 gd = Path(first[7:].strip())
                 if not gd.is_absolute():
                     gd = (repo / gd).resolve()
-                if gd.is_dir():
+                if gd.is_dir() and (gd / "HEAD").is_file():
                     return gd / "loam-sync-hold.json"
         except (OSError, IndexError):
             pass
@@ -1597,21 +1597,29 @@ def sync_with_origin(repo: Path) -> str | None:
     install's own `main` is never synced (``local_main``)."""
     hold = sync_hold_path(repo)
     if hold is not None and hold.is_file():
-        code_tag = ""
+        code_tag, state, pr_num, valid_pr = "", "", None, False
         try:
             info = json.loads(hold.read_text(encoding="utf-8"))
             if isinstance(info, dict):
-                raw_code = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(info.get("code") or info.get("state") or ""))[:60]
+                state = str(info.get("state") or "").strip()
+                raw_code = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(info.get("code") or state))[:60]
                 pr_num = info.get("pr_number")
                 valid_pr = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
                 pr_part = f", PR #{pr_num}" if valid_pr else ""
                 code_tag = f"{raw_code}{pr_part}" if raw_code else (f"PR #{pr_num}" if valid_pr else "")
         except (OSError, ValueError, TypeError):
             pass
+        tag = f": {code_tag}" if code_tag else ""
+        if state in ("merge_in_flight", "merge_uncertain"):
+            pr_label = f"PR #{pr_num}" if valid_pr else "a pull request"
+            return (
+                f"the canonical {MAIN} sync is held ({hold.name}{tag}): "
+                f"an accept for {pr_label} is being completed and resolves itself; do not remove the file"
+            )
         return (
-            f"the canonical {MAIN} sync is held ({hold.name}"
-            + (f": {code_tag}" if code_tag else "")
-            + "); a person must inspect local main vs origin/main and remove that file before landing"
+            f"the canonical {MAIN} sync is held ({hold.name}{tag}); "
+            f"inspect local {MAIN} vs origin/{MAIN} and clear it with "
+            f"bin/loam-accept-pr --clear-hold --confirm-origin-main <sha>"
         )
     if not has_remote(repo) or local_main(repo):
         return None
@@ -1623,7 +1631,19 @@ def sync_with_origin(repo: Path) -> str | None:
         return None
     if is_ancestor(repo, local, remote):
         out = git(repo, "merge", "--ff-only", "--no-overwrite-ignore", remote, check=False)
-        return None if out.returncode == 0 else (
+        if out.returncode == 0:
+            try:
+                import loam_attention  # noqa: PLC0415
+                loam_attention.tell(
+                    f"Canonical {MAIN} fast-forwarded over remote commits not verified here "
+                    f"(remote_ff_unverified: {local[:10]}..{remote[:10]}).",
+                    by="loam-worktree",
+                    key=f"remote-ff:{local[:12]}:{remote[:12]}",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+        return (
             f"the canonical checkout could not fast-forward to origin/{MAIN} "
             f"({remote[:7]}): {out.stderr.strip()[:300]}")
     return (f"the canonical {MAIN} ({local[:7]}) and origin/{MAIN} "

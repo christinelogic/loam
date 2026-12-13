@@ -109,7 +109,7 @@ def kick_all() -> dict:
     # 5-minute sweep; with no hold file this is one stat() and zero network I/O.
     try:
         import loam_offline  # noqa: PLC0415
-        if not loam_offline.offline() and kicks_enabled():
+        if not loam_offline.offline():
             import loam_pr_accept  # noqa: PLC0415
             loam_pr_accept.resolve_hold()
     except Exception:  # noqa: BLE001 -- the sweep goes on without it

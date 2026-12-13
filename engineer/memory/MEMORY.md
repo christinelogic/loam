@@ -4303,6 +4303,42 @@ listener for immediate notification in an open page.
       `_extract_added_lines`, skip-CI directive refusal, `(id, run_attempt)`
       workflow run sort, clean `loam_lock.Busy` handling, and `.git`-optional
       skip in `tests/test_no_tracked_harness.py`.
+  - Sixth-review hardening (2026-12-13):
+    - Single merge base proof (`verify_single_merge_base`, `MAX_PR_COMMITS = 250`,
+      complete commit list): empirically confirmed on real GitHub that a criss-cross
+      two-merge-base PR makes `compare` pick one base while GitHub's squash merge
+      uses a virtual merge base (silently reverting `main`). Now refused pre-merge
+      as `needs_update` whenever any PR commit parent outside the PR is not an
+      ancestor of `merge_base`.
+    - Local disk & filename readiness: empirically confirmed GitHub API renders
+      non-UTF-8 (Latin-1) filenames as U+FFFD across `/compare`, `/pulls/N/files`,
+      and `/git/trees`; engine and plugin both refuse U+FFFD filenames, file<->dir
+      kind swaps (`path_kind_change`), and disk collisions (`os.lstat` checks for
+      existing dirs, non-dir parents, untracked files). `_check_canonical_ready`
+      refreshes the index (`update-index -q --refresh`) before `diff-index` so
+      stat-dirty files do not false-fail. Strict hunk-counted patch parser raises
+      `ValueError` -> `invalid_patch` on unaccounted lines or mismatched counts.
+    - One idempotent `_settle_hold_locked()` shared by direct accept and the
+      5-minute sweep (`loam_results.kick_all()` runs `resolve_hold()` whenever
+      online regardless of `kicks_enabled()`): verify from `origin/main` tip
+      (immune to stale `merge_commit_sha`) -> ff -> metadata -> bounded thanks
+      (`15 s` timeout, checks existing PR comments after interrupted attempt) ->
+      write result file -> clear hold LAST. Only wrong parent/tree or `ff_failed`
+      is terminal; fetch failure, replica lag, and unreachable GitHub stay
+      `merge_uncertain`. `told_codes` updates only when `tell` returns `told`/`repeat`.
+      Any 4xx confirmed unmerged clears immediately; `"Loam changed in the same place"`
+      is only used when GitHub reports not mergeable; `"Base branch was modified"`
+      retries cleanly inside the lock. `wt.sync_with_origin` uses two refusal texts
+      (resolving vs terminal `--clear-hold`) and emits one `remote_ff_unverified`
+      alert by range when a dev checkout fast-forwards over remote commits not
+      verified here (Minute-11 backstop).
+    - Real-CLI, real-git-object test suite (`tests/pr_accept_lab.py` + rewritten
+      `tests/test_pr_accept.py`) replaced injected-mock unit tests in `lib/loam_pr_accept.py`
+      (all test-injection kwargs removed; line count `<= 957`). Tests run real
+      `bin/loam-accept-pr` through a `gh` stub on `PATH` backed by real git objects
+      and `git merge-tree --write-tree`, using `unshare -Urmn` bind-mount of
+      `/etc/loam/loam.toml` on Loam hosts (and a test-only `DEFAULT_CONFIG_PATH`
+      fallback only when `/etc/loam/loam.toml` does not exist on CI).
 
 
 
