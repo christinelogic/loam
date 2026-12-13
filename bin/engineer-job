@@ -631,6 +631,12 @@ def resolve_continuation(project: eng.Project, continue_job: str) -> tuple[str |
         )
 
     p = paths(project, continue_job)
+    if read_brief_meta(p).get("accepted_grant"):
+        return None, (
+            f"Refused before starting: job {continue_job} was a sealed "
+            f"accepted-contribution conflict handoff and cannot be continued "
+            f"into an ordinary engineer session."
+        )
     if still_running(p):
         return None, (
             f"Refused before starting: job {continue_job} is still running "
@@ -729,6 +735,7 @@ def read_brief_meta(p: dict[str, Path]) -> dict:
         # continuation.
         "tier": (head.get("tier") or "").strip().lower()
         if (head.get("tier") or "").strip().lower() in eng.TIERS else "",
+        "accepted_grant": (head.get("accepted_grant") or "").strip(),
         "body": text,
     }
 
@@ -1239,13 +1246,40 @@ def land_job(project: eng.Project, job_id: str, record: dict, title: str,
         extra = {"title": own[0] if own else title or job_id,
                  "summary": own[1] if own else ""}
     accepted_grant = None
-    if not lands_by_pr(project) and (p["dir"] / "accepted-contribution.json").is_file():
+    expected_gid = (read_brief_meta(p).get("accepted_grant") or "").strip()
+    if not lands_by_pr(project) and expected_gid:
         import loam_pr_accept  # noqa: PLC0415
-        accepted_grant = loam_pr_accept.grant_for_job(p["dir"])
+        accepted_grant = loam_pr_accept.grant_for_job(
+            p["dir"], job_id, expected_grant_id=expected_gid,
+        )
+        if accepted_grant is None:
+            msg = (
+                f"Refused to land: accepted-contribution grant {expected_gid!r} "
+                f"is missing, expired, consumed, unbound to job {job_id}, or "
+                f"accepting is disabled."
+            )
+            landing_say(p)(msg)
+            return {
+                "state": "not_landed",
+                "reason": "invalid_grant",
+                "detail": msg,
+                "sha": None,
+                "files": [],
+                "branch": record["branch"],
+                "worktree": record["path"],
+                "pushed": False,
+                "code": "invalid_grant",
+            }
     result = wt.land(project, record, message, keep_tree=keep_tree,
                      say=landing_say(p), release=release,
                      cancelled=landing_cancel(p),
                      accepted=accepted_grant, **extra)
+    if accepted_grant is not None and result.get("state") == "landed" and result.get("pushed") is True:
+        try:
+            import loam_pr_accept  # noqa: PLC0415
+            loam_pr_accept.consume_grant(accepted_grant["grant_id"])
+        except Exception:  # noqa: BLE001
+            pass
     if project.platform and result.get("state") == "landed" and not result.get("notes_only"):
         import loam_units
         if loam_units.split_marker().exists():
@@ -2722,17 +2756,54 @@ def run_inner(project: eng.Project, job_id: str) -> int:
         "since": loam_lock.now_iso(), "boot_id": boot_id(),
         "probe": probe_seconds() or None}), encoding="utf-8")
 
+    handoff_gid = (meta.get("accepted_grant") or "").strip()
     # The wall (stage two): the session's Bash is held to the tree as its
     # Write is. Raised around a probe first, because a job whose wall does not
     # hold must not run without one.
     if not probe_seconds():
-        why = wt.wall_check(project, record, p["dir"])
+        want_handoff_wall = bool(handoff_gid and not lands_by_pr(project))
+        why = (wt.wall_check(project, record, p["dir"], handoff_seal=True)
+               if want_handoff_wall
+               else wt.wall_check(project, record, p["dir"]))
         if why:
             loam_lock._release(tree_handle)  # noqa: SLF001
             free_slot()
             write_result(p, {"ok": False, "stage": "refused", "receipt_text": (
                 f"Refused before starting: {why}. Nothing ran; a job does "
                 f"not run without its wall.")})
+            return 3
+
+    handoff_grant = None
+    if handoff_gid and not lands_by_pr(project):
+        import loam_pr_accept  # noqa: PLC0415
+        handoff_grant = loam_pr_accept.grant_for_job(
+            p["dir"], job_id, expected_grant_id=handoff_gid,
+        )
+        if handoff_grant is None:
+            loam_lock._release(tree_handle)  # noqa: SLF001
+            free_slot()
+            write_result(p, {"ok": False, "stage": "refused", "receipt_text": (
+                f"Refused before starting: accepted-contribution grant {handoff_gid!r} "
+                f"is missing, expired, consumed, unbound to job {job_id}, or accepting is disabled.")})
+            return 3
+        # Pre-fetch the exact accepted PR commit into the job clone BEFORE the
+        # sealed session starts so the session does not need GitHub/network
+        # access and cannot accidentally merge a moved head.
+        pr_num = int(handoff_grant["pr_number"])
+        want_head = str(handoff_grant["head_sha"]).lower()
+        pr_ref = f"refs/loam/accepted-pr-{pr_num}"
+        if (wt.rev(tree, pr_ref) or "").lower() != want_head:
+            origin_url = wt.git(wt.canonical(project), "remote", "get-url", "origin", check=False).stdout.strip()
+            fetch_src = origin_url or str(wt.canonical(project))
+            wt.git(tree, "fetch", "--quiet", "--no-tags", fetch_src,
+                   f"+refs/pull/{pr_num}/head:{pr_ref}", check=False, timeout=180)
+        if (wt.rev(tree, pr_ref) or "").lower() != want_head:
+            loam_pr_accept.consume_grant(handoff_gid)
+            loam_lock._release(tree_handle)  # noqa: SLF001
+            free_slot()
+            write_result(p, {"ok": False, "stage": "refused", "receipt_text": (
+                f"Refused before starting: PR #{pr_num} head moved away from accepted commit "
+                f"{want_head[:10]} before conflict handoff began.")})
             return 3
 
     started_at = eng.now_utc()
@@ -2878,16 +2949,24 @@ def run_inner(project: eng.Project, job_id: str) -> int:
             argv += ["--add-dir", str(paths(project, continue_job)["dir"])]
     if runtime == "claude":
         argv += ["--settings", json.dumps(claude_job_settings(project, job_id))]
-    # Supply enabled plugins' servers and instructions at launch.
-    plugin_words = contributions.lane_prompt("engineer")
+    # Supply enabled plugins' servers and instructions at launch — suppressed
+    # completely during an accepted-PR conflict handoff so untrusted PR code
+    # cannot steer or invoke owner-credentialed plugin MCP tools.
+    is_handoff = handoff_grant is not None
+    plugin_words = "" if is_handoff else contributions.lane_prompt("engineer")
+    lane_mcp_servers = {} if is_handoff else contributions.lane_servers("engineer")
     # Non-Claude platform sessions receive the platform instructions and write boundaries
-    # at launch.
+    # at launch. `wall_script` already locks brief.md and accepted-contribution.json
+    # read-only inside every real wall, so ordinary calls keep their original signature.
     protect, platform_dirs = platform_walls(project, runtime, tree, workdir)
     grant_marker = p["dir"] / "accepted-contribution.json"
-    if grant_marker.is_file():
-        protect = [*protect, grant_marker]
+    if is_handoff:
+        if p["brief"].is_file():
+            protect = [*protect, p["brief"]]
+        if grant_marker.is_file():
+            protect = [*protect, grant_marker]
     if runtime == "claude":
-        plugin_mcp = contributions.lane_mcp_file("engineer")
+        plugin_mcp = None if is_handoff else contributions.lane_mcp_file("engineer")
         if plugin_mcp:
             argv += ["--mcp-config", str(plugin_mcp)]
         if plugin_words:
@@ -2903,7 +2982,7 @@ def run_inner(project: eng.Project, job_id: str) -> int:
             extra_dirs=vault_dirs, fork_from=resume_from,
             instructions_text=instructions,
             model=job_model, effort=job_effort,
-            mcp_servers=contributions.lane_servers("engineer"),
+            mcp_servers=lane_mcp_servers,
             platform=project.platform,
             suppress_project_docs=(project.platform or project.lane_of == "Loam"),
             # Read-only where the repository does not track the harness. A
@@ -2923,14 +3002,17 @@ def run_inner(project: eng.Project, job_id: str) -> int:
             instructions = f"{instructions.rstrip()}\n\n{plugin_words}\n"
         p["dir"].joinpath(agy_job.INSTRUCTIONS).write_text(
             instructions, encoding="utf-8")
-        agy_job.write_mcp_config(p["dir"], contributions.lane_servers("engineer"))
+        agy_job.write_mcp_config(p["dir"], lane_mcp_servers)
         # Antigravity has no write sandbox to name the harness in, so the
         # wall holds it, where the tree does not track it (as for Codex).
         if not project.platform:
             protect = [tree / name for name in agy_job.HARNESS
                        if (tree / name).exists() and not wt.tracked(tree, name)]
-            if grant_marker.is_file():
-                protect.append(grant_marker)
+            if is_handoff:
+                if p["brief"].is_file():
+                    protect.append(p["brief"])
+                if grant_marker.is_file():
+                    protect.append(grant_marker)
 
         def agy_argv(model: str | None, effort, text: str = prompt) -> list[str]:
             """The walled command line for one Antigravity attempt: the
@@ -2939,8 +3021,11 @@ def run_inner(project: eng.Project, job_id: str) -> int:
                 prompt=agy_job.prompt_arg(p["dir"], agy_job.compose(instructions, text)),
                 job_dir=p["dir"], conversation=resume_from,
                 model=model, effort=effort,
-                extra_dirs=[*platform_dirs, *vault_dirs,
+                extra_dirs=[*([] if is_handoff else platform_dirs), *vault_dirs,
                             *([paths(project, continue_job)["dir"]] if resume_from else [])])
+            if is_handoff:
+                return wt.walled(project, record, p["dir"], line, protect=protect,
+                                 handoff_seal=True)
             return wt.walled(project, record, p["dir"], line, protect=protect)
         argv = agy_argv(job_model, job_effort)
     elif on_opencode:
@@ -2950,27 +3035,39 @@ def run_inner(project: eng.Project, job_id: str) -> int:
         oc_instructions_file = p["dir"] / opencode_job.INSTRUCTIONS
         oc_instructions_file.write_text(instructions, encoding="utf-8")
         os.chmod(oc_instructions_file, 0o600)
-        oc_mcp_servers = contributions.lane_servers("engineer")
+        oc_mcp_servers = lane_mcp_servers
         # OpenCode has no write sandbox of its own, so the mount-namespace wall
         # holds untracked harness files read-only (as for Antigravity).
         if not project.platform:
             protect = [tree / name for name in opencode_job.HARNESS
                        if (tree / name).exists() and not wt.tracked(tree, name)]
-            if grant_marker.is_file():
-                protect.append(grant_marker)
+            if is_handoff:
+                if p["brief"].is_file():
+                    protect.append(p["brief"])
+                if grant_marker.is_file():
+                    protect.append(grant_marker)
         job_model, job_effort = opencode_job.resolve_model(job_model, job_effort)
         if choice.get("model") is None and job_model:
             choice["model"] = job_model
 
         def oc_command_for_port(port: int) -> list[str]:
+            if is_handoff:
+                return wt.walled(project, record, p["dir"],
+                                 opencode_job.serve_argv(port), protect=protect,
+                                 handoff_seal=True)
             return wt.walled(project, record, p["dir"],
                              opencode_job.serve_argv(port), protect=protect)
         argv = []
     else:
         # `protect` only when a platform job on another CLI has some: every
         # other job's wall is raised by the call it always was.
-        argv = (wt.walled(project, record, p["dir"], argv, protect=protect)
-                if protect else wt.walled(project, record, p["dir"], argv))
+        if is_handoff:
+            argv = wt.walled(project, record, p["dir"], argv, protect=protect,
+                             handoff_seal=True)
+        elif protect:
+            argv = wt.walled(project, record, p["dir"], argv, protect=protect)
+        else:
+            argv = wt.walled(project, record, p["dir"], argv)
     os.environ.update(wt.wall_env())
     # Record the engine and model actually passed to the provider.
     if not probe:
