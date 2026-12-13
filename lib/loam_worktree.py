@@ -237,14 +237,18 @@ def _strip_own_signoff(body: str, want: str) -> str:
 
 def push_gate(repo: Path, since: str | None, deny: Path | None = None,
               head: str = MAIN, objects: Path | None = None, *,
-              expected: tuple[str, str] | None = None) -> list[str]:
+              expected: tuple[str, str] | None = None,
+              accepted: dict | list[dict] | None = None) -> list[str]:
     """Why `head` may not be pushed past `since` (what the remote has; None
     for a remote that has nothing). Empty when it may. ``deny`` defaults to
     the checkout's `loam.pushDeny`. ``objects`` is the repository the
     commits are read from when it is not ``repo`` (a landing asks of the
     job's clone before the canonical checkout has its commits); the
     deny list always comes from ``repo``. The launcher passes the resolved job
-    identity as ``expected``; a standalone check uses the checkout identity."""
+    identity as ``expected``; a standalone check uses the checkout identity.
+    ``accepted`` is a narrow accepted-contribution grant (or list of grants)
+    minted by `lib/loam_pr_accept.py` after DCO+CLA verification; when omitted,
+    any commit whose author or committer differs from ``expected`` is refused."""
     objects = objects or repo
     spec = [f"{since}..{head}"] if since else [head]
     commits = git(objects, "rev-list", "--reverse", *spec, check=False).stdout.split()
@@ -256,13 +260,22 @@ def push_gate(repo: Path, since: str | None, deny: Path | None = None,
     name, email = expected if expected is not None else identity(repo)
     want = f"{name} <{email}>"
     big, allows, problems = deny_rules(repo, deny)
+    commits_meta: list[dict[str, str]] = []
     for sha in commits:
         meta = git(objects, "show", "-s", "--format=%an <%ae>%x00%cn <%ce>%x00%B",
                    sha).stdout
         author, committer, body = (meta.split("\0", 2) + ["", ""])[:3]
-        for role, who in (("author", author), ("committer", committer)):
-            if who != want:
-                problems.append(f"{sha[:7]}: {role} is {who!r}, expected {want!r}")
+        if accepted is not None:
+            commits_meta.append({
+                "sha": sha,
+                "author": author,
+                "committer": committer,
+                "body": body,
+            })
+        else:
+            for role, who in (("author", author), ("committer", committer)):
+                if who != want:
+                    problems.append(f"{sha[:7]}: {role} is {who!r}, expected {want!r}")
         if not big:
             continue
         scan_body = _strip_own_signoff(body, want) if (name and email) else body
@@ -280,6 +293,12 @@ def push_gate(repo: Path, since: str | None, deny: Path | None = None,
                 for m in big.finditer(line[1:]):
                     if not any(path == w and rx.search(m.group(0)) for w, rx in allows):
                         problems.append(f"{sha[:7]}: {path} adds {m.group(0)!r}")
+    if accepted is not None:
+        import loam_pr_accept  # noqa: PLC0415
+        id_problems = loam_pr_accept.validate_accepted_range(
+            repo, commits_meta, want, accepted)
+        if id_problems:
+            problems = id_problems + problems
     return problems
 
 
@@ -339,9 +358,13 @@ def remake(repo: Path, since: str, head: str, pick) -> str:
             mapped[sha] = sha
             continue
         if change is not None:
-            an = cn = change[0]
-            ae = ce = change[1]
-            body = change[2].encode("utf-8", "surrogateescape")
+            if len(change) == 5:
+                an, ae, cn, ce, msg = change
+            else:
+                an = cn = change[0]
+                ae = ce = change[1]
+                msg = change[2]
+            body = msg.encode("utf-8", "surrogateescape")
         else:
             (an, ae), (cn, ce) = a[:2], c[:2]
         env = dict(os.environ, GIT_AUTHOR_NAME=an, GIT_AUTHOR_EMAIL=ae,
@@ -393,10 +416,14 @@ def remote_tips(repo: Path) -> list[str]:
 
 
 def settle_commits(want: dict, repo: Path, tree: Path, branch: str,
-                   main_sha: str, say, result: dict | None = None) -> str | None:
+                   main_sha: str, say, result: dict | None = None, *,
+                   accepted: dict | None = None) -> str | None:
     """Set the clone's identity and normalize unpublished commits before merging.
     Preserve signatures. An ungated checkout also preserves human attribution.
-    Return the previous tip if the branch moves."""
+    When ``accepted`` is a verified outside-contribution grant, preserve the
+    contributor's exact authorship and verbatim DCO/CLA message (keeping
+    original PR commit hashes intact when present, and normalizing only the
+    committer on rebased commits). Return the previous tip if the branch moves."""
     if not is_clone(tree):
         return None
     if not want["name"] or not want["email"]:
@@ -417,10 +444,39 @@ def settle_commits(want: dict, repo: Path, tree: Path, branch: str,
     gated = gate_on(repo)
     agents = {(name, email.lower()), (identity(repo)[0], identity(repo)[1].lower())}
     kept_signed: list[str] = []
+    accept_mod = None
+    accept_authors: set[tuple[str, str]] = set()
+    accept_cla_ver = ""
+    if accepted is not None:
+        import loam_pr_accept  # noqa: PLC0415
+        if loam_pr_accept.is_valid_grant(accepted):
+            accept_mod = loam_pr_accept
+            _, accept_authors = loam_pr_accept._grant_commit_sets(accepted)
+            accept_cla_ver = loam_pr_accept.expected_cla_version_for(repo, accepted)
+
+    want_str = f"{name} <{email}>"
 
     def pick(sha, author, committer, message, signed):
         if sha not in own:
             return None
+        if accept_mod is not None:
+            author_s = f"{author[0]} <{author[1]}>"
+            committer_s = f"{committer[0]} <{committer[1]}>"
+            ok, mode = accept_mod.check_commit_identity(
+                sha, author_s, committer_s, message, want_str, accepted,
+                expected_cla_version=accept_cla_ver)
+            if ok and mode in ("accepted_original", "accepted_rebased"):
+                return None
+            # Rebased contributor commit whose committer still needs normalizing
+            # to the landing identity: preserve exact contributor author + trailers.
+            if (author[0], author[1].lower()) in accept_authors:
+                if accept_mod.commit_has_outside_cla(
+                        author_s, message, want_str,
+                        expected_cla_version=accept_cla_ver):
+                    if signed:
+                        kept_signed.append(sha[:10])
+                        return None
+                    return author[0], author[1], name, email, message
         if not (gated or loam_git_identity.agent_made(author, committer, agents)):
             return None
         clean = loam_git_identity.strip_provider(message)
@@ -462,17 +518,32 @@ def landings_only(repo: Path, since: str) -> bool:
 
 
 def reauthor_landed(repo: Path, since: str | None, *,
-                    expected: tuple[str, str]) -> tuple[str, str] | None:
+                    expected: tuple[str, str],
+                    accepted: dict | list[dict] | None = None) -> tuple[str, str] | None:
     """Re-author the landed commits `origin` lacks when another identity
     holds them and only landings put them there: (old main, new main), or
-    None when nothing was done."""
+    None when nothing was done. Never re-authors an accepted contribution or
+    any foreign-authored commit carrying valid DCO+CLA trailers."""
+    if accepted:
+        return None
     name, email = expected
     head = rev(repo, MAIN)
+    want_str = f"{name} <{email}>"
     if not since or not head or not name or not email \
             or not is_ancestor(repo, since, head) \
-            or not foreign(repo, since, head, f"{name} <{email}>") \
             or not landings_only(repo, since):
         return None
+    foreign_shas = foreign(repo, since, head, want_str)
+    if not foreign_shas:
+        return None
+    import loam_pr_accept  # noqa: PLC0415
+    cla_ver = loam_pr_accept.expected_cla_version_for(repo)
+    for sha in foreign_shas:
+        meta = git(repo, "show", "-s", "--format=%an <%ae>%x00%B", sha, check=False).stdout
+        author, body = (meta.split("\0", 1) + [""])[:2]
+        if loam_pr_accept.commit_has_outside_cla(
+                author, body, want_str, expected_cla_version=cla_ver):
+            return None
     mark = rev(repo, BACKUP_MARK) if has_remote(repo, BACKUP) else None
     if mark and not is_ancestor(repo, mark, since):
         return None         # the off-box copy already took them
@@ -491,12 +562,14 @@ def reauthor_landed(repo: Path, since: str | None, *,
     return head, new
 
 
-def push_origin(project: eng.Project, *, expected: tuple[str, str] | None = None) -> bool | str:
+def push_origin(project: eng.Project, *, expected: tuple[str, str] | None = None,
+                accepted: dict | list[dict] | None = None) -> bool | str:
     """Push `main` to `origin`, through the gate when the checkout has
     one: True, or why not. Gated, it first re-authors landed commits
     (``reauthor_landed``), which may move `main`."""
     repo = canonical(project)
     problems = []
+    grants = accepted
     if gate_on(repo):
         git(repo, "fetch", "--quiet", "--no-tags", "origin", MAIN, check=False,
             timeout=120)
@@ -504,13 +577,24 @@ def push_origin(project: eng.Project, *, expected: tuple[str, str] | None = None
         if expected is None:
             want = job_identity(project, repo)
             expected = want["name"], want["email"]
-        reauthor_landed(repo, since, expected=expected)
-        problems = push_gate(repo, since, expected=expected)
+        if grants is None:
+            import loam_pr_accept  # noqa: PLC0415
+            found = loam_pr_accept.active_grants(loam_marketplace_pin.repo_slug(repo))
+            if found:
+                grants = found
+        reauthor_landed(repo, since, expected=expected, accepted=grants)
+        problems = push_gate(repo, since, expected=expected, accepted=grants)
     if problems:
         shown = "; ".join(problems[:5]) + (
             f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
         return f"held by the push gate: {shown}"
     push = git(repo, "push", "--quiet", "origin", MAIN, check=False, timeout=180)
+    if push.returncode == 0 and grants is not None:
+        try:
+            import loam_pr_accept  # noqa: PLC0415
+            loam_pr_accept.prune_landed_grants(repo)
+        except Exception:  # noqa: BLE001
+            pass
     return True if push.returncode == 0 else (
         (push.stderr or push.stdout).strip()[:400] or f"exit {push.returncode}")
 
@@ -1866,7 +1950,8 @@ def land(project: eng.Project, record: dict, message: str, *,
          keep_tree: bool = False, say=None, release: str | None = None,
          title: str | None = None, summary: str = "",
          target_pr: int | None = None, reply: str = "",
-         cancelled=None) -> dict:
+         cancelled=None, accepted: dict | None = None,
+         github_merge=None) -> dict:
     """Land the job's branch on `main` (``_land_once``), with the memory note
     kept out of the way of the work (the section above). Same result, and
     ``memory_held`` ({"reason", "detail", "patch"}) when the note did not
@@ -1874,9 +1959,9 @@ def land(project: eng.Project, record: dict, message: str, *,
     say = say or (lambda _text: None)
     kw = dict(keep_tree=keep_tree, say=say, release=release, title=title,
               summary=summary, target_pr=target_pr, reply=reply,
-              cancelled=cancelled)
+              cancelled=cancelled, accepted=accepted, github_merge=github_merge)
     tree, branch = Path(record["path"]), record["branch"]
-    if project.pull_request or not tree.is_dir():
+    if project.pull_request or not tree.is_dir() or accepted is not None:
         return _land_once(project, record, message, **kw)
     try:
         committed = commit_memory(project, tree, say)
@@ -1948,7 +2033,8 @@ def _land_once(project: eng.Project, record: dict, message: str, *,
                keep_tree: bool = False, say=None, release: str | None = None,
                title: str | None = None, summary: str = "",
                target_pr: int | None = None, reply: str = "",
-               cancelled=None) -> dict:
+               cancelled=None, accepted: dict | None = None,
+               github_merge=None) -> dict:
     """Land the job's branch on `main`. Always returns a result, never raises:
 
         state    landed | nothing | not_landed
@@ -2026,11 +2112,15 @@ def _land_once(project: eng.Project, record: dict, message: str, *,
                     return result
                 _land_tested(project, repo, tree, branch, message, keep_tree,
                              result, say, record, cancelled, lock, finish,
-                             require_tests=bool(release), retry_lock=None)
+                             require_tests=bool(release) or accepted is not None,
+                             retry_lock=None, accepted=accepted,
+                             github_merge=github_merge)
         else:
             _land_tested(project, repo, tree, branch, message, keep_tree,
                          result, say, record, cancelled, lock, finish,
-                         require_tests=bool(release), retry_lock=queue_lock)
+                         require_tests=bool(release) or accepted is not None,
+                         retry_lock=queue_lock, accepted=accepted,
+                         github_merge=github_merge)
         rel = result.get("release") or {}
         if project.platform and rel.get("state") == "pushed" and rel.get("sha"):
             gh_rel = _publish_github_release(repo, rel["tag"], rel["sha"], say=say)
@@ -2458,7 +2548,8 @@ def canonical_ready(repo: Path, result: dict) -> bool:
 
 
 def _prepare(project, repo, tree, branch, message, result, say, record, want,
-             locked=False, *, require_tests: bool = False):
+             locked=False, *, require_tests: bool = False,
+             accepted: dict | None = None):
     """Merge the branch into `main` as it stands now and test the merged
     tree, touching nothing but the job's tree. Returns ``(main_sha, tip,
     merged)``: ``merged`` is None when the branch has nothing `main` lacks,
@@ -2473,7 +2564,8 @@ def _prepare(project, repo, tree, branch, message, result, say, record, want,
             f"`{MAIN}` was rewritten since this job began, and replaying the "
             f"job's own commits onto it stopped: {replay}"))
         return None
-    if settle_commits(want, repo, tree, branch, main_sha, say, result):
+    if settle_commits(want, repo, tree, branch, main_sha, say, result,
+                      accepted=accepted):
         result["reauthored"] = True
     tip = branch_tip(tree, branch)
     result["head"] = head_note(tree, branch)
@@ -2523,7 +2615,8 @@ def _prepare(project, repo, tree, branch, message, result, say, record, want,
         # Only what this landing adds is read: a commit
         # already on `main` is the push's to report, not this job's.
         held = push_gate(repo, main_sha, head=merged, objects=tree,
-                         expected=(want["name"], want["email"]))
+                         expected=(want["name"], want["email"]),
+                         accepted=accepted)
         if held:
             back_to_branch(tree, branch, merged, result, force=True)
             result.update(reason="gate", gate=held, main=main_sha, detail=(
@@ -2600,7 +2693,8 @@ def _finish_nothing(project, record, keep_tree, result, main_sha) -> None:
 
 
 def _finish_landed(project, repo, tree, branch, keep_tree, result, say,
-                   record, cancelled, tip, merged, expected) -> None:
+                   record, cancelled, tip, merged, expected, *,
+                   accepted: dict | None = None, github_merge=None) -> None:
     """Under the lock, with `main` where the tested merge was made: move the
     branch and then `main` to the tested commit, merge the memory, push.
     A commit made on the branch since ``tip`` was tested is carried onto
@@ -2621,6 +2715,32 @@ def _finish_landed(project, repo, tree, branch, keep_tree, result, say,
     if stop_for_cancel(cancelled, result, say):
         # The branch may be on the merge; the branch is what is kept.
         git(tree, "checkout", "--quiet", "-f", branch, check=False)
+        return
+    if github_merge is not None:
+        # Accepted PR clean rebase path: GitHub executes the rebase merge so
+        # the pull request is marked `merged: true`, then local `main` fast-
+        # forwards to `origin/main` and verifies the resulting tree OID.
+        main_before = rev(repo, MAIN) or ""
+        with timed(result, "push"):
+            gh_res = github_merge(repo, main_before, merged, accepted)
+        if not isinstance(gh_res, dict) or not gh_res.get("ok"):
+            detail = (gh_res.get("detail") if isinstance(gh_res, dict) else str(gh_res)) or "GitHub merge failed"
+            result.update(reason="push", detail=detail)
+            return
+        result.update(
+            state="landed",
+            sha=gh_res.get("sha") or rev(repo, MAIN),
+            pushed=True,
+            merged_on_github=bool(gh_res.get("merged_on_github", True)),
+            merge_method=gh_res.get("merge_method") or "rebase",
+            tree_matched=bool(gh_res.get("tree_matched", True)),
+        )
+        result["memory"] = merge_memory_back(project, record)
+        backup = push_backup(repo)
+        if backup is not None:
+            result["backup"] = backup
+        if not keep_tree:
+            remove_tree(project, record, delete_branch=True)
         return
     if is_clone(tree):
         # The one write into the canonical repository a job's work causes:
@@ -2644,7 +2764,7 @@ def _finish_landed(project, repo, tree, branch, keep_tree, result, say,
         result["local_only"] = True     # a release install's own main
     elif has_remote(repo):
         with timed(result, "push"):
-            result["pushed"] = push_origin(project, expected=expected)
+            result["pushed"] = push_origin(project, expected=expected, accepted=accepted)
         now = rev(repo, MAIN)
         if now and now != merged:
             # The push re-authored landed commits (``reauthor_landed``): the
@@ -2664,7 +2784,8 @@ def _finish_landed(project, repo, tree, branch, keep_tree, result, say,
 
 def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                  say, record, cancelled, lock, finish, *,
-                 require_tests: bool = False, retry_lock=None) -> None:
+                 require_tests: bool = False, retry_lock=None,
+                 accepted: dict | None = None, github_merge=None) -> None:
     """A `main`-merging landing; see the section above."""
     result["retests"] = 0
     result["tested_under_lock"] = False
@@ -2684,7 +2805,7 @@ def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                     return
                 ready = _prepare(project, repo, tree, branch, message, result,
                                  say, record, want, locked=True,
-                                 require_tests=require_tests)
+                                 require_tests=require_tests, accepted=accepted)
                 if ready is None:
                     return
                 main_sha, tip, merged = ready
@@ -2692,14 +2813,15 @@ def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                     _finish_nothing(project, record, keep_tree, result, main_sha)
                 else:
                     _finish_landed(project, repo, tree, branch, keep_tree,
-                                   result, say, record, cancelled, tip, merged, expected)
+                                   result, say, record, cancelled, tip, merged, expected,
+                                   accepted=accepted, github_merge=github_merge)
                 finish()
             return
 
         if stop_for_cancel(cancelled, result, say):
             return
         ready = _prepare(project, repo, tree, branch, message, result, say,
-                         record, want, require_tests=require_tests)
+                         record, want, require_tests=require_tests, accepted=accepted)
         if (ready is None and result.get("reason") == "test_timeout"
                 and not retried_timeout and retry_lock is not None):
             retried_timeout = True
@@ -2712,7 +2834,8 @@ def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                 result["reason"] = None
                 result.pop("main", None)
                 ready = _prepare(project, repo, tree, branch, message, result,
-                                 say, record, want, require_tests=require_tests)
+                                 say, record, want, require_tests=require_tests,
+                                 accepted=accepted)
         if ready is None:
             return
         main_sha, tip, merged = ready
@@ -2730,7 +2853,8 @@ def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                     _finish_nothing(project, record, keep_tree, result, main_sha)
                 else:
                     _finish_landed(project, repo, tree, branch, keep_tree,
-                                   result, say, record, cancelled, tip, merged, expected)
+                                   result, say, record, cancelled, tip, merged, expected,
+                                   accepted=accepted, github_merge=github_merge)
                 finish()
                 return
         # Lost the race: the lock is already let go.
