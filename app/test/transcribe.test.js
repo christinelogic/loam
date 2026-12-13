@@ -21,7 +21,7 @@ import {
   geminiType,
 } from '../../plugins/_listed/dictation/server/transcribe.js'
 import { dictationApp } from './audio-servers.mjs'
-import { shut, logInto } from './harness.js'
+import { shut, logInto, unreachableServer } from './harness.js'
 
 const KEY = 'test-gemini-key-not-a-real-one'
 
@@ -274,11 +274,12 @@ test('when both Flash and verbatim fallback refuse, fail, or hear nothing, a sen
 })
 
 test('a Gemini that cannot be reached is a 502 with a sentence', async (t) => {
-  const gemini = await fakeGemini()
-  const gone = gemini.url
-  await shut(gemini.server)
-  const app = await appWith({ GEMINI_API_KEY: KEY, GEMINI_API_URL: gone })
-  t.after(() => shut(app.server))
+  const gone = await unreachableServer()
+  const app = await appWith({ GEMINI_API_KEY: KEY, GEMINI_API_URL: gone.url })
+  t.after(async () => {
+    await shut(app.server)
+    await shut(gone.server)
+  })
   const res = await post(app)
   assert.equal(res.status, 502)
   assert.match((await res.json()).error, /could not be reached/)

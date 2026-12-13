@@ -1432,6 +1432,8 @@ def test_seventh_review_protections() -> None:
               (rc8, res8))
 
     # Sweep cold-import check: kick_all() with no hold imports ZERO loam_pr_accept/loam_worktree modules.
+    # A no-hold sweep never reads the accept config, so omit the CI-fallback preamble that would
+    # pre-import loam_pr_accept before kick_all() runs.
     with AcceptLab("sweep_zero_imports") as lab:
         p_sw = lab.py("""
             import json, sys, loam_results
@@ -1440,7 +1442,7 @@ def test_seventh_review_protections() -> None:
                 "pr_accept_imported": "loam_pr_accept" in sys.modules,
                 "worktree_imported": "loam_worktree" in sys.modules,
             }))
-        """)
+        """, patch_config_fallback=False)
         sw_j = json.loads(p_sw.stdout.strip().splitlines()[-1]) if p_sw.returncode == 0 else {}
         check("Part 3: clear 5-minute sweep imports neither loam_pr_accept nor loam_worktree",
               p_sw.returncode == 0 and sw_j == {"pr_accept_imported": False, "worktree_imported": False},

@@ -26,7 +26,7 @@ import {
 import { dictationApp } from './audio-servers.mjs'
 
 const PUBLIC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public')
-import { TOKEN, fakeBroker, appAgainst, shut, closing, until, logInto } from './harness.js'
+import { TOKEN, fakeBroker, appAgainst, shut, closing, until, logInto, unreachableServer } from './harness.js'
 
 const REQUEST_KEYS = ['ts', 'level', 'event', 'id', 'method', 'path', 'query', 'status', 'bytes', 'ms']
 
@@ -129,17 +129,16 @@ test('a 5xx from the broker is an error line carrying the broker\'s sentence, on
 
 test('an exception the server catches is logged under the request\'s id, on its one line', async (t) => {
   // A broker that is not there: the relay throws, and the page is answered 502.
-  const gone = http.createServer()
-  gone.listen(0, '127.0.0.1')
-  await once(gone, 'listening')
-  const url = `http://127.0.0.1:${gone.address().port}`
-  await shut(gone)
+  const gone = await unreachableServer()
 
   const lines = []
-  const { server } = createApp({ config: readConfig({ BROKER_URL: url, BROKER_TOKEN: TOKEN }), log: logInto(lines) })
+  const { server } = createApp({ config: readConfig({ BROKER_URL: gone.url, BROKER_TOKEN: TOKEN }), log: logInto(lines) })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  t.after(() => shut(server))
+  t.after(async () => {
+    await shut(server)
+    await shut(gone.server)
+  })
 
   const res = await fetch(`http://127.0.0.1:${server.address().port}/api/agents`)
   assert.equal(res.status, 502)

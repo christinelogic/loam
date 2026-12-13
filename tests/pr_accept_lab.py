@@ -811,9 +811,10 @@ class AcceptLab:
             parsed = None
         return p.returncode, parsed, p.stdout, p.stderr
 
-    def py(self, code: str, *, env: dict[str, str] | None = None, timeout: int = 120) -> subprocess.CompletedProcess:
+    def py(self, code: str, *, env: dict[str, str] | None = None, timeout: int = 120,
+           patch_config_fallback: bool = True) -> subprocess.CompletedProcess:
         pre = f"import pathlib, sys; sys.path.insert(0, {str(self.canon / 'lib')!r})\n"
-        if not _can_bind_etc_loam():
+        if patch_config_fallback and not _can_bind_etc_loam():
             pre += f"import loam_pr_accept as _pa; _pa.DEFAULT_CONFIG_PATH = pathlib.Path({str(self.cfg)!r})\n"
         return self.run_ns([sys.executable, "-c", pre + textwrap.dedent(code)], env=env, timeout=timeout,
                            patch_config_fallback=False)

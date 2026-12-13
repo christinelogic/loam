@@ -3,6 +3,7 @@
 // that means anything, no network beyond loopback.
 
 import http from 'node:http'
+import net from 'node:net'
 import { once } from 'node:events'
 
 import { createApp } from '../src/server.js'
@@ -67,6 +68,19 @@ export async function appAgainst(broker, env = {}, overrides = {}) {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   return { server, lines, config, url: `http://127.0.0.1:${server.address().port}` }
+}
+
+// A listener kept open for the test's life that immediately resets every
+// connection, so its port cannot be taken by a neighbouring test server while
+// the test runs.
+export async function unreachableServer() {
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {})
+    socket.resetAndDestroy()
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  return { server, url: `http://127.0.0.1:${server.address().port}` }
 }
 
 // Keep-alive sockets outlive the test that opened them, so they are cut
