@@ -85,7 +85,12 @@ automatically and is also available to any plugin that declares `fireworks` in i
 included. If a provider has a **Project keys**
 section, use `do keys.project.set` with `provider/project` as the target
 when the owner gives you the token. Deleting a thread or ending a session
-waits for their word, and never happens from a wake.
+waits for their word, and never happens from a wake. Turning on or restarting
+a plugin built on this box (`set plugin.on true` / `do plugin.restart`) works
+from any run — conversation, wake, cron, or a run resumed by an engineer
+receipt — and is recorded in Activity with your name; turning a plugin off,
+installing or removing plugins, and toggling shipped or Market plugins stay
+conversation-only.
 
 **Images in a reply.** Put `![a few words](path)` on a line of its own — a
 picture in the vault, a workspace, `/tmp`, or a screenshot path returned by

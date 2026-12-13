@@ -660,14 +660,21 @@ ENTRIES: list[Entry] = [
     # appearance.*.theme chose it, so there is one truth), and its PATCH is
     # the broker's 409 saying so. Installing is two calls: the first answers
     # what the plugin declares and a `confirm` token, the second sends the
-    # same link with that token. All three happen on the owner's word, in a
-    # conversation.
+    # same link with that token. Turning ON or restarting a plugin built on
+    # this box (`source.kind == "built"`) is allowed from any run
+    # (conversation, wake, cron, receipt resume, attention); turning any
+    # plugin off, toggling or restarting shipped/Market/link plugins, and
+    # install/remove/auto_update stay conversation-only.
     Entry("plugin.on", "setting", "A plugin turned on or off",
           "PATCH /api/plugins/{plugin}", route="PATCH /v1/plugins/{plugin}",
           target="plugin id", options="plugins", unattended=False,
           values="true or false; a theme is chosen with appearance.*.theme instead",
           body=lambda v, m: {"on": v}, read="GET /v1/plugins/{plugin}",
-          pick=lambda a, m: a["plugin"]["on"]),
+          pick=lambda a, m: a["plugin"]["on"],
+          note="Turning on a plugin built on this box (`source.kind` = `built`) "
+               "works from any run (conversation, wake, cron, or receipt resume). "
+               "Turning any plugin off, or toggling a shipped or Market/link-installed "
+               "plugin, is conversation-only."),
     Entry("plugin.auto_update", "setting", "Update this Market or link plugin automatically",
           "PATCH /api/plugins/{plugin}", route="PATCH /v1/plugins/{plugin}",
           target="plugin id", options="plugins", unattended=False,
@@ -704,7 +711,9 @@ ENTRIES: list[Entry] = [
           target="plugin id", values="true", unattended=False,
           body=lambda v, m: {},
           note="Only that plugin's server restarts; the broker and every "
-               "conversation are untouched. Turning it off stops it."),
+               "conversation are untouched. Turning it off stops it. "
+               "Works from any run for a plugin built on this box; "
+               "conversation-only for shipped or Market/link-installed plugins."),
 
     # -- Settings: this device -------------------------------------------------
     *[Entry(f"device.{k}", "setting", label, "(browser storage)", reach=DEVICE,
@@ -1157,6 +1166,16 @@ def parse_value(raw: Any) -> Any:
         return raw
 
 
+def _built_plugin(target: str) -> bool:
+    """Whether ``target`` names a plugin built on this box (Yours layer,
+    ``source.kind == "built"``), read live from the broker."""
+    _, path = _fill("GET /v1/plugins/{plugin}", target)
+    info = call("GET", path)
+    plugin = info.get("plugin") or {}
+    return (plugin.get("layer") == "yours"
+            and (plugin.get("source") or {}).get("kind") == "built")
+
+
 def change(key: str, value: Any, by: str, target: str = "", member: str = "",
            reason: str = "") -> dict:
     """``set`` and ``do``: the entry's broker route with the entry's body and
@@ -1169,14 +1188,21 @@ def change(key: str, value: Any, by: str, target: str = "", member: str = "",
         raise SettingsError("who is changing it? pass `by` (your own name)")
     if who not in _roster():
         raise SettingsError(f"`by`: no persona named {by!r} on this box")
+    value = parse_value(value)
     lane = unattended_lane()
     if lane and not e.unattended:
-        raise SettingsError(
-            f"{key} is done only in a conversation, on {lc.OWNER_NAME}'s word; this "
-            f"is an unattended run ({lane})")
+        if (e.key == "plugin.on" and value is True) or e.key == "plugin.restart":
+            if not _built_plugin(target):
+                raise SettingsError(
+                    f"{key} is allowed on an unattended run ({lane}) only for a "
+                    f"plugin built on this box; {target!r} is not one "
+                    f"(done only in a conversation, on {lc.OWNER_NAME}'s word)")
+        else:
+            raise SettingsError(
+                f"{key} is done only in a conversation, on {lc.OWNER_NAME}'s word; this "
+                f"is an unattended run ({lane})")
     if e.member and not member:
         raise SettingsError(f"{key} needs `member`: which member of the thread")
-    value = parse_value(value)
     method, path = _fill(e.route, target)
     payload = e.body(value, member)
     payload["by"] = who

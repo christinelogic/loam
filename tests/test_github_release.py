@@ -491,6 +491,8 @@ try:
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(s_origin)], check=True)
     s_dev = TMP / "sign-dev"
     subprocess.run(["git", "init", "-q", "-b", "main", str(s_dev)], check=True)
+    git(s_dev, "config", "user.name", "Ada Lovelace")
+    git(s_dev, "config", "user.email", "1815+ada@users.noreply.github.com")
     write(s_dev / sg.SIGNERS_FILE, signer_line)
     write(s_dev / "manifest.json", json.dumps({"version": "0.3.0"}) + "\n")
     write(s_dev / "docs/releases/0.3.0.md", sample_notes("0.3.0"))

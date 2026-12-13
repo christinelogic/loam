@@ -21,6 +21,9 @@ SHIPPED, SHIPPED2, YOURS = TMP / "shipped", TMP / "shipped-2", TMP / "plugins"
 os.environ["LOAM_VAULT"] = str(TMP / "vault")
 os.environ["LOAM_AI_LABS"] = str(TMP / "ai-labs")
 os.environ["LOAM_THREADS_STATE"] = str(TMP / "state")
+os.environ["LOAM_SCHEDULE_STATE"] = str(TMP / "state" / "schedules")
+os.environ["LOAM_NOTIFICATIONS_FILE"] = str(TMP / "state" / "notifications" / "state.json")
+os.environ["LOAM_VAPID_FILE"] = str(TMP / "config" / "vapid.json")
 os.environ["LOAM_HOST_SETTINGS"] = str(TMP / "broker" / "settings.json")
 os.environ["LOAM_PLUGIN_SHIPPED"] = f"{SHIPPED}:{SHIPPED2}:{TMP / 'absent'}"
 os.environ.pop("LOAM_PLUGINS_DIR", None)       # read the default first, below
@@ -890,6 +893,8 @@ async def main():
               and body["removed"] == "pet" and not (YOURS / "pet").exists(), body)
 
         # -- the same, from a persona's hands ----------------------------------
+        import loam_activity as act  # noqa: PLC0415
+
         out = await cli(port, "describe", "plugin.on")
         check("describe plugin.on: the switchable plugins as `allowed`",
               "lamp" in out["setting"].get("allowed", [])
@@ -897,17 +902,81 @@ async def main():
         out = await cli(port, "set", "plugin.on", "false", "--target", "lamp")
         check("set plugin.on false as a persona: read back false",
               out.get("ok") and out.get("value") is False and out["by"] == "ada", out)
+        check("set plugin.on false in conversation records an Activity setting-change",
+              any(r["actor"] == "ada" and r["title"] == "Ada turned off Lamp"
+                  for r in act.setting_changes()), act.setting_changes())
         out = await cli(port, "get", "plugin.on", "--target", "lamp")
         check("get plugin.on: what the page's GET says",
               out.get("value") is False, out)
+
+        # Built plugin (`source.kind == "built"`): turning ON works from every
+        # run type (conversation, wake, cron, receipt resume, attention, engineer),
+        # records an Activity setting-change with the agent's name, and the owner
+        # can still turn it off in one tap.
+        for label, lane in (
+            ("conversation", None),
+            ("explicit conversation lane", "conversation"),
+            ("reflection wake", "reflection"),
+            ("cron", "cron:watch"),
+            ("engineer receipt resume", "result:20261212-162920-deadbeef"),
+            ("system attention run", "attention"),
+            ("engineer lane", "engineer:20261212-162920-deadbeef"),
+        ):
+            status, _ = await http(port, "PATCH", "/v1/plugins/lamp", {"on": False})
+            before_count = len(act.setting_changes())
+            out = await cli(port, "set", "plugin.on", "true", "--target", "lamp",
+                            lane=lane)
+            added = act.setting_changes()[before_count:]
+            check(f"set plugin.on true for built plugin from {label}: allowed and recorded",
+                  status == 200 and out.get("ok") and out.get("value") is True
+                  and row("lamp", "yours")["on"] is True
+                  and len(added) == 1
+                  and added[0]["actor"] == "ada"
+                  and added[0]["title"] == "Ada turned on Lamp",
+                  (out, added))
+        # Turning on a plugin that is already on does not duplicate Activity notices.
+        before_count = len(act.setting_changes())
         out = await cli(port, "set", "plugin.on", "true", "--target", "lamp",
-                        lane="cron:watch")
-        check("set plugin.on from a cron: refused, unchanged",
-              out.get("ok") is False and "unattended" in out.get("error", "")
-              and row("lamp", "yours")["on"] is False, out)
+                        lane="reflection")
+        check("set plugin.on true when already on: succeeds without duplicate Activity notice",
+              out.get("ok") and out.get("value") is True
+              and len(act.setting_changes()) == before_count,
+              (out, act.setting_changes()[before_count:]))
+        # Owner can still turn it off in one tap (no agent setting-change recorded).
+        before_count = len(act.setting_changes())
+        status, body = await http(port, "PATCH", "/v1/plugins/lamp", {"on": False})
+        check("owner turns built plugin off in one tap (no agent setting-change)",
+              status == 200 and body["plugin"]["on"] is False
+              and len(act.setting_changes()) == before_count, (status, body))
+        # Turn lamp back on for the unattended OFF refusal checks below.
+        await http(port, "PATCH", "/v1/plugins/lamp", {"on": True})
+
+        # Unattended turning OFF of even a built plugin stays refused.
+        for lane in ("reflection", "cron:watch", "result:20261212-162920-deadbeef"):
+            out = await cli(port, "set", "plugin.on", "false", "--target", "lamp",
+                            lane=lane)
+            check(f"set plugin.on false for built plugin from {lane}: refused, unchanged",
+                  out.get("ok") is False and "unattended" in out.get("error", "")
+                  and row("lamp", "yours")["on"] is True, out)
+
+        # Unattended turning ON of a shipped plugin stays refused.
+        await http(port, "PATCH", "/v1/plugins/read-aloud", {"on": False})
+        for lane in ("reflection", "cron:watch", "result:20261212-162920-deadbeef"):
+            out = await cli(port, "set", "plugin.on", "true", "--target", "read-aloud",
+                            lane=lane)
+            check(f"set plugin.on true for shipped plugin from {lane}: refused, unchanged",
+                  out.get("ok") is False and "unattended" in out.get("error", "")
+                  and "built on this box" in out.get("error", "")
+                  and row("read-aloud", "shipped")["on"] is False, out)
+
         out = await cli(port, "set", "plugin.on", "true", "--target", "midnight-gone")
         check("set plugin.on for no such plugin: the broker's 404 sentence",
               out.get("ok") is False and "no plugin" in out.get("error", ""), out)
+        out = await cli(port, "set", "plugin.on", "true", "--target", "midnight-gone",
+                        lane="reflection")
+        check("set plugin.on for no such plugin from wake: the broker's 404 sentence",
+              out.get("ok") is False and "no plugin" in out.get("error", ""), out)
+
         out = await cli(port, "do", "plugin.install", LINK)
         answer = out.get("answer") or {}
         check("do plugin.install <link>: the preview, its declaration and token",
@@ -920,8 +989,91 @@ async def main():
         check("do plugin.install with the token: installed, by Ada",
               out2.get("ok") and (out2.get("answer") or {}).get("installed")
               and line.get("installed_by") == "ada", out2)
+
+        # Unattended turning ON of a Market/link-installed plugin stays refused
+        # (even if edited locally).
+        await http(port, "PATCH", "/v1/plugins/pet", {"on": False})
+        for lane in ("reflection", "cron:watch", "result:20261212-162920-deadbeef"):
+            out = await cli(port, "set", "plugin.on", "true", "--target", "pet",
+                            lane=lane)
+            check(f"set plugin.on true for link-installed plugin from {lane}: refused, unchanged",
+                  out.get("ok") is False and "unattended" in out.get("error", "")
+                  and "built on this box" in out.get("error", "")
+                  and row("pet", "yours")["on"] is False, out)
+        (YOURS / "pet" / "local-note.txt").write_text("edited\n")
+        out = await cli(port, "set", "plugin.on", "true", "--target", "pet",
+                        lane="reflection")
+        check("set plugin.on true for locally edited link plugin from wake: still refused",
+              out.get("ok") is False and "unattended" in out.get("error", "")
+              and row("pet", "yours")["on"] is False, out)
+
+        # plugin.restart: allowed from every run type for a built server plugin,
+        # refused on unattended runs for shipped or link-installed server plugins.
+        plugin(YOURS, "local-app", {"kind": ["app"], "name": "Local app",
+                                    "server": {"run": "python3 server/main.py"}},
+               files={"server/main.py": "print('ok')\n"})
+        plugin(SHIPPED, "shipped-srv", {"kind": ["app"], "name": "Shipped srv",
+                                        "server": {"run": "python3 server/main.py"}},
+               files={"server/main.py": "print('ok')\n"})
+        await http(port, "PATCH", "/v1/plugins/local-app", {"on": True})
+        await http(port, "PATCH", "/v1/plugins/shipped-srv", {"on": True})
+        srv = P._servers()
+        real_start = srv.start
+        restarted = []
+        srv.start = lambda pid, spec, fresh=False: (restarted.append((pid, fresh)) or {"state": "running"})
+        try:
+            for label, lane in (
+                ("conversation", None),
+                ("reflection wake", "reflection"),
+                ("cron", "cron:watch"),
+                ("engineer receipt resume", "result:20261212-162920-deadbeef"),
+                ("system attention run", "attention"),
+            ):
+                restarted.clear()
+                before_count = len(act.setting_changes())
+                out = await cli(port, "do", "plugin.restart", "--target", "local-app",
+                                lane=lane)
+                added = act.setting_changes()[before_count:]
+                check(f"do plugin.restart for built server plugin from {label}: allowed and recorded",
+                      out.get("ok") and restarted == [("local-app", True)]
+                      and len(added) == 1
+                      and added[0]["actor"] == "ada"
+                      and added[0]["title"] == "Ada restarted Local app's server",
+                      (out, restarted, added))
+            for lane in ("reflection", "cron:watch", "result:20261212-162920-deadbeef"):
+                restarted.clear()
+                out = await cli(port, "do", "plugin.restart", "--target", "shipped-srv",
+                                lane=lane)
+                check(f"do plugin.restart for shipped server plugin from {lane}: refused",
+                      out.get("ok") is False and "unattended" in out.get("error", "")
+                      and "built on this box" in out.get("error", "")
+                      and restarted == [], (out, restarted))
+            (YOURS / "pet" / "server").mkdir(exist_ok=True)
+            (YOURS / "pet" / "server" / "main.py").write_text("print('ok')\n")
+            await http(port, "PATCH", "/v1/plugins/pet", {"on": True})
+            restarted.clear()
+            out = await cli(port, "do", "plugin.restart", "--target", "pet",
+                            lane="reflection")
+            check("do plugin.restart for link-installed server plugin from wake: refused",
+                  out.get("ok") is False and "unattended" in out.get("error", "")
+                  and "built on this box" in out.get("error", "")
+                  and restarted == [], (out, restarted))
+            await http(port, "PATCH", "/v1/plugins/pet", {"on": False})
+        finally:
+            srv.start = real_start
+
+        # plugin.install, plugin.remove, plugin.auto_update remain refused on unattended runs.
         out = await cli(port, "do", "plugin.install", LINK, lane="cron:watch")
         check("do plugin.install from a cron: refused",
+              out.get("ok") is False and "unattended" in out.get("error", ""), out)
+        out = await cli(port, "do", "plugin.remove", "--target", "lamp",
+                        lane="reflection")
+        check("do plugin.remove of a built plugin from a wake: refused, kept",
+              out.get("ok") is False and "unattended" in out.get("error", "")
+              and (YOURS / "lamp").exists(), out)
+        out = await cli(port, "set", "plugin.auto_update", "false", "--target", "pet",
+                        lane="reflection")
+        check("set plugin.auto_update from a wake: refused",
               out.get("ok") is False and "unattended" in out.get("error", ""), out)
         out = await cli(port, "do", "plugin.remove", "--target", "read-aloud")
         check("do plugin.remove of a shipped plugin: the broker's 409 sentence",
@@ -942,10 +1094,11 @@ async def main():
 asyncio.run(main())
 check("the registry's plugin entries name the routes the broker serves",
       settings.BY_KEY["plugin.on"].route == "PATCH /v1/plugins/{plugin}"
+      and settings.BY_KEY["plugin.restart"].route == "POST /v1/plugins/{plugin}/restart"
       and settings.BY_KEY["plugin.install"].route == "POST /v1/plugins"
       and settings.BY_KEY["plugin.remove"].route == "DELETE /v1/plugins/{plugin}"
       and all(not settings.BY_KEY[k].unattended
-              for k in ("plugin.on", "plugin.install", "plugin.remove")))
+              for k in ("plugin.on", "plugin.restart", "plugin.install", "plugin.remove")))
 
 
 # -- bin/plugins-autocommit -------------------------------------------------

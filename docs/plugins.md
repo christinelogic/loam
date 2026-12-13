@@ -1529,8 +1529,14 @@ whether the plugin is on or off; whether to run it is the page's decision.
 
 The same changes are a persona's through `bin/settings`
 (`plugin.on`, `plugin.install`, `plugin.remove`, and since 2026-11-13
-`plugin.restart`), calling these routes with `by`; they are refused from a
-wake or a cron.
+`plugin.restart`), calling these routes with `by`. Turning **on** or restarting
+a plugin built on this box (`layer == "yours"` and `source.kind == "built"`)
+works from any run (conversation, wake, cron, receipt resume, or attention);
+the broker records the change in Activity (and announces it like other agent
+setting changes) and the owner can turn it off in one tap in Settings ›
+Plugins. Turning any plugin off, toggling or restarting a shipped or
+Market/link-installed plugin, `plugin.install`, `plugin.remove`, and
+`plugin.auto_update` remain conversation-only (refused from unattended runs).
 
 ### What loam-ui would change to make its themes `PLUGIN.md` plugins
 

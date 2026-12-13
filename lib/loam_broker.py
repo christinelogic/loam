@@ -874,6 +874,11 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def now_iso_ms() -> str:
+    now = datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+
+
 def epoch_iso(seconds) -> str | None:
     """A rate_limit_event's reset time, which arrives as a unix epoch, as the
     UTC string every other time on this interface is written in. The epoch is

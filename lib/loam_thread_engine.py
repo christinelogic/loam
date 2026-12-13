@@ -2897,12 +2897,19 @@ class ThreadEngine:
             except Exception as exc:  # noqa: BLE001
                 detail = getattr(exc, "detail", None)
                 reclaimed = detail.get("reclaimed") if isinstance(detail, dict) else None
-                if (reclaimed in RECLAIM_REASONS
+                exited_before_send = (
+                    isinstance(detail, dict) and detail.get("exited") is True
+                )
+                retry_reason = (
+                    reclaimed if reclaimed in RECLAIM_REASONS
+                    else ("exited" if exited_before_send else None)
+                )
+                if (retry_reason is not None
                         and not getattr(self.broker, "stopping", False)):
                     if turn.reclaims < RECLAIM_RETRIES:
-                        raise _Reclaimed(reclaimed) from exc
+                        raise _Reclaimed(retry_reason) from exc
                     self._record_turn_retried(turn, "exhausted", session=session,
-                                              provider=engine, reason=reclaimed)
+                                              provider=engine, reason=retry_reason)
                 if (_is_in_flight_error(exc)
                         and not getattr(self.broker, "stopping", False)
                         and turn.in_flight_retries < len(IN_FLIGHT_DELAYS)):
@@ -3800,15 +3807,13 @@ class ThreadEngine:
         # Once the threshold is known the next message can replace this session.
         now = time.time()
         due = now + threads.PAUSE_S
-        # Persistent providers have an earlier, known idle reap. Antigravity
-        # releases its process on every turn and keeps a resumable conversation.
         # Floor the private handoff debounce at DEFAULT_THREAD_IDLE_S (600 s) so
         # shorter small-box idle unloads do not spawn a forked summary CLI on
         # every brief pause; ordinary unload/resume reads the CLI's durable
         # history directly without needing a handoff note.
         last = getattr(session, "last_activity", None)
         handoff_floor = max(cfg.THREAD_IDLE_S, cfg.DEFAULT_THREAD_IDLE_S)
-        if session.provider != "antigravity" and isinstance(last, (int, float)):
+        if isinstance(last, (int, float)):
             due = min(due, last + handoff_floor)
         if over_threshold(session_context(session, context)):
             due = now

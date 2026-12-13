@@ -5445,8 +5445,19 @@ class Server:
                         body = await asyncio.to_thread(loam_plugin_review.action, pid, fields)
                     elif set(fields) == {"on"}:
                         before_standing = set(threads_rec.standing_specs())
+                        try:
+                            was_on = bool((await asyncio.to_thread(loam_plugins.one, pid))["plugin"].get("on"))
+                        except loam_plugins.PluginError:
+                            was_on = None
                         body = await asyncio.to_thread(loam_plugins.set_on, pid, fields["on"], by)
                         self._sync_standing_rows(before_standing)
+                        name = (body.get("plugin") or {}).get("name") or pid
+                        print(f"plugins: {pid} {'on' if fields['on'] else 'off'} by "
+                              f"{by or lc.OWNER_ID}", file=sys.stderr, flush=True)
+                        if by and was_on != fields["on"]:
+                            verb = "turned on" if fields["on"] else "turned off"
+                            self.announce_change(
+                                f"{threads_rec.display(by)} {verb} {name}", by=by)
                     elif "auto_update" in fields and set(fields) <= {"auto_update", "replace_changes"}:
                         body = await asyncio.to_thread(loam_plugins.set_auto_update, pid,
                                                        fields["auto_update"], fields.get("replace_changes"))
@@ -5469,8 +5480,12 @@ class Server:
                 by = author(payload)
                 body = await asyncio.to_thread(loam_plugins.restart_server,
                                                tail[0], by)
+                name = (body.get("plugin") or {}).get("name") or tail[0]
                 print(f"plugins: restarted {tail[0]}'s server by {by or lc.OWNER_ID}",
                       file=sys.stderr, flush=True)
+                if by:
+                    self.announce_change(
+                        f"{threads_rec.display(by)} restarted {name}'s server", by=by)
                 writer.write(response(200, body, nocache))
             elif tail[1:2] == ["secrets"] and len(tail) in (2, 3, 4):
                 # Only the owner can set or check a credential. Store it in the plugin's private secrets.env.

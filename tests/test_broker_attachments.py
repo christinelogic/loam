@@ -466,14 +466,16 @@ async def main() -> None:
     check("OpenCode names the stored audio path and audio/ogg type",
           f"- {stored_audio['ogg']['path']} (audio/ogg," in oc_text, True)
 
-    # Antigravity: passes stored path in prompt text and skips video preview.
+    # Antigravity: passes stored path in stream-json stdin prompt and skips video preview.
     agy_sess = broker.adopt(broker_mod.AntigravitySession("probe"))
     agy_sess.state = "running"
+    agy_sess.proc = FakeProc()
     import loam_provider_session as ps
-    orig_exec = asyncio.create_subprocess_exec
+    agy_sess._proc_model, agy_sess._proc_effort = ps.agy.resolve_variant(
+        agy_sess.model, agy_sess.effort)
+    agy_sess._proc_config_sig = agy_sess._config_signature(agy_sess._extra_dirs())
     orig_write_inst = ps.agy.write_instructions
     orig_video_preview = ps.agy.video_preview
-    agy_argv = []
     preview_called = False
 
     def spy_video_preview(*args, **kwargs):
@@ -481,20 +483,14 @@ async def main() -> None:
         preview_called = True
         return False
 
-    async def fake_agy_exec(*args, **kwargs):
-        agy_argv.extend(args)
-        raise OSError("stubbed agy spawn")
-
     ps.agy.write_instructions = lambda workspace: None
     ps.agy.video_preview = spy_video_preview
-    asyncio.create_subprocess_exec = fake_agy_exec
     try:
         await agy_sess.send_message("", ogg_carried)
     finally:
-        asyncio.create_subprocess_exec = orig_exec
         ps.agy.write_instructions = orig_write_inst
         ps.agy.video_preview = orig_video_preview
-    agy_prompt_text = " ".join(str(a) for a in agy_argv)
+    agy_prompt_text = agy_sess.proc.stdin.lines[-1]["message"]["content"]
     check("Antigravity skips video_preview for audio attachments", preview_called, False)
     check("Antigravity passes the stored audio path and audio/ogg type in the prompt",
           f"- {stored_audio['ogg']['path']} (audio/ogg," in agy_prompt_text

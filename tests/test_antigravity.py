@@ -174,6 +174,264 @@ def test_argv() -> None:
     assert add_dirs == ["/s/one", "/s/two"], add_dirs
 
 
+def test_stream_argv_and_user_input_message() -> None:
+    line = agy.stream_argv(None, None, None)
+    assert "--input-format" in line and line[line.index("--input-format") + 1] == "stream-json"
+    assert "--output-format" in line and line[line.index("--output-format") + 1] == "stream-json"
+    assert "--dangerously-skip-permissions" in line
+    assert "--print" not in " ".join(line)
+    assert "--conversation" not in line
+    line2 = agy.stream_argv("c9", "m", "high", extra_dirs=[Path("/s/one")])
+    assert line2[line2.index("--conversation") + 1] == "c9"
+    assert line2[line2.index("--model") + 1] == "m"
+    assert line2[line2.index("--effort") + 1] == "high"
+    assert line2[line2.index("--add-dir") + 1] == "/s/one"
+    msg = agy.user_input_message("hello world")
+    assert msg == {"event": "user", "message": {"content": "hello world"}}
+
+
+def test_batched_tools_share_round_message_id_and_ignore_system_message() -> None:
+    import loam_session  # noqa: PLC0415
+
+    t = agy.Translator("s-batch")
+    events = []
+    for line in [
+        {"event": "init", "init": {"conversation_id": "c-batch", "model": "gemini-x", "tools": ["search_web"]}},
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 0, "state": "DONE", "step_type": "system_message"}},
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 1, "state": "DONE", "step_type": "user_input"}},
+        # Round 1: planner step 2 dispatches 3 batched search_web calls (steps 3, 4, 5)
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 2, "state": "DONE", "step_type": "agent_response"}},
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 3, "state": "ACTIVE", "step_type": "tool",
+            "tool_name": "search_web", "tool_info": {"args": {"query": "q1"}}}},
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 3, "state": "DONE", "step_type": "tool",
+            "tool_name": "search_web", "tool_info": {"output": "r1"}}},
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 4, "state": "ACTIVE", "step_type": "tool",
+            "tool_name": "search_web", "tool_info": {"args": {"query": "q2"}}}},
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 4, "state": "DONE", "step_type": "tool",
+            "tool_name": "search_web", "tool_info": {"output": "r2"}}},
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 5, "state": "ACTIVE", "step_type": "tool",
+            "tool_name": "search_web", "tool_info": {"args": {"query": "q3"}}}},
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 5, "state": "DONE", "step_type": "tool",
+            "tool_name": "search_web", "tool_info": {"error": {"type": "timeout", "message": "timed out"}}}},
+        # Round 2: final response step 6
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 6, "state": "ACTIVE", "step_type": "agent_response",
+            "text_delta": "Done."}},
+        {"event": "step_update", "step_update": {
+            "conversation_id": "c-batch", "step_index": 6, "state": "DONE", "step_type": "agent_response"}},
+        {"event": "result", "result": {
+            "conversation_id": "c-batch", "status": "SUCCESS", "response": "Done.",
+            "duration_seconds": 3.0, "num_turns": 2}},
+    ]:
+        events += t.feed(line)
+
+    assert t.conversation_id == "c-batch"
+    tool_events = [
+        (e["message"]["id"], b["id"], b["name"])
+        for e in events if e["type"] == "assistant"
+        for b in e["message"]["content"] if b["type"] == "tool_use"
+    ]
+    # No fake system_message tool_use; all 3 batched searches share round message.id "agy-2".
+    assert tool_events == [
+        ("agy-2", "agy-3", "search_web"),
+        ("agy-2", "agy-4", "search_web"),
+        ("agy-2", "agy-5", "search_web"),
+    ], tool_events
+
+    # Structured dict error in tool_info surfaces cleanly.
+    tool_results = [
+        (b["tool_use_id"], b["content"])
+        for e in events if e["type"] == "user"
+        for b in e["message"]["content"] if b["type"] == "tool_result"
+    ]
+    assert tool_results == [("agy-3", "r1"), ("agy-4", "r2"), ("agy-5", "timeout: timed out")], tool_results
+
+    # Distinct assistant message.ids equal true model rounds (2), not tool count (5).
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = Path(tmp) / "p"
+        proj.mkdir()
+        (proj / "s-batch.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+        saved_sessions = loam_session.SESSIONS_DIR
+        loam_session.SESSIONS_DIR = Path(tmp)
+        try:
+            assert loam_session.round_trips("s-batch") == 2
+        finally:
+            loam_session.SESSIONS_DIR = saved_sessions
+
+    # begin_turn resets per-turn state while keeping model and conversation_id.
+    t.begin_turn(started_at=100.0)
+    assert t.model == "gemini-x" and t.conversation_id == "c-batch" and t.done is False
+
+
+def test_resident_warm_session_lifecycle_and_timestamps() -> None:
+    import asyncio
+    import re
+    import stat
+    import loam_provider_session as ps  # noqa: PLC0415
+
+    ts_ms_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+    ts_sec_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ws = root / "ai-labs" / "alpha"
+        (ws / ".agents").mkdir(parents=True)
+        (ws / ".agents" / "mcp_config.json").write_text('{"mcpServers":{}}\n', encoding="utf-8")
+        (ws / "CLAUDE.md").write_text("You are Alpha.\n", encoding="utf-8")
+        (ws / "agent.json").write_text('{"name":"Alpha"}\n', encoding="utf-8")
+        calls_log = root / "calls.jsonl"
+        fake_agy = root / "fake-agy"
+        fake_agy.write_text(
+            f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+conv = args[args.index("--conversation") + 1] if "--conversation" in args else None
+model = args[args.index("--model") + 1] if "--model" in args else "gemini-default"
+log = Path({str(calls_log)!r})
+
+def record(item):
+    rows = [json.loads(l) for l in log.read_text().splitlines() if l.strip()] if log.exists() else []
+    rows.append(item)
+    log.write_text("\\n".join(json.dumps(r) for r in rows) + "\\n")
+
+active_conv = conv or f"conv-{{os.getpid()}}"
+record({{"kind": "start", "pid": os.getpid(), "conv": conv, "model": model}})
+print(json.dumps({{"event": "init", "init": {{
+    "conversation_id": active_conv, "model": model, "permission_mode": "always-proceed", "tools": ["search_web"],
+}}}}), flush=True)
+
+step = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    prompt = str((msg.get("message") or {{}}).get("content") or "")
+    record({{"kind": "turn", "pid": os.getpid(), "conv": active_conv, "model": model, "prompt": prompt}})
+    step += 1
+    if "POISON" in prompt:
+        print(json.dumps({{"event": "result", "result": {{
+            "conversation_id": active_conv, "status": "ERROR",
+            "error": "NOT_FOUND (code 404): Requested entity was not found.",
+            "duration_seconds": 0.1, "num_turns": 1,
+        }}}}), flush=True)
+        continue
+    reply = f"reply:{{model}}:{{os.getpid()}}"
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "conversation_id": active_conv, "step_index": step, "step_type": "agent_response",
+        "state": "ACTIVE", "text_delta": reply,
+    }}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "conversation_id": active_conv, "step_index": step, "step_type": "agent_response",
+        "state": "DONE",
+    }}}}), flush=True)
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": active_conv, "status": "SUCCESS", "response": reply,
+        "duration_seconds": 0.05, "num_turns": 1, "usage": {{"input_tokens": 12, "output_tokens": 4}},
+    }}}}), flush=True)
+""",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IXUSR)
+
+        saved_dir = cfg.SESSION_DIR
+        saved_labs = cfg.AI_LABS
+        saved_agy = agy.AGY
+        saved_login = agy.login_state
+        cfg.SESSION_DIR = root / "sessions"
+        cfg.AI_LABS = root / "ai-labs"
+        agy.AGY = str(fake_agy)
+        agy.login_state = lambda fresh=False: {"connected": True, "reason": None, "models": []}
+
+        async def scenario() -> None:
+            sess = ps.AntigravitySession("alpha", session_id="s-warm-1", model="gemini-a")
+            await sess.start()
+            try:
+                # Warm process is live and idle (not falsely marked working by startup init).
+                assert sess.is_live() is True
+                assert sess.status() == "idle"
+                pid1 = sess.proc.pid
+                conv1 = sess.thread_id
+                assert conv1 == f"conv-{pid1}"
+
+                async def run_turn(prompt: str) -> dict:
+                    q: asyncio.Queue = asyncio.Queue()
+                    sess.subscribers.add(q)
+                    try:
+                        await sess.send_message(prompt)
+                        while True:
+                            ev = await asyncio.wait_for(q.get(), timeout=5.0)
+                            if ev is not None and ev.get("type") == "result":
+                                return ev
+                    finally:
+                        sess.subscribers.discard(q)
+
+                # Turn 1 and Turn 2 reuse the exact same warm PID; process_start flips True -> False.
+                r1 = await run_turn("first turn")
+                assert r1["is_error"] is False and sess.is_live() is True and sess.status() == "done"
+                r2 = await run_turn("second turn")
+                assert r2["is_error"] is False and sess.proc.pid == pid1
+                assert [t["process_start"] for t in sess.turns] == [True, False], sess.turns
+
+                # Model switch recycles the warm process on the next turn, resuming conv1.
+                await sess.set_choices({"model": "gemini-b"})
+                r3 = await run_turn("third turn on model b")
+                assert r3["is_error"] is False
+                pid2 = sess.proc.pid
+                assert pid2 != pid1
+                assert sess.thread_id == conv1
+                assert sess.turns[-1]["process_start"] is True
+
+                # Poisoned error recycles on the next turn WITHOUT resuming the poisoned conversation.
+                r4 = await run_turn("trigger POISON")
+                assert r4["is_error"] is True and sess.turns[-1].get("poisoned") is True
+                r5 = await run_turn("recover after poison")
+                assert r5["is_error"] is False
+                pid3 = sess.proc.pid
+                assert pid3 != pid2
+                assert sess.thread_id == f"conv-{pid3}" != conv1
+            finally:
+                await sess.stop(reason="idle")
+
+            assert sess.state == "exited" and sess.is_live() is False
+            assert ts_sec_re.match(sess.last_event_at or ""), sess.last_event_at
+
+            # Every event in the session journal carries millisecond UTC ISO `ts`,
+            # and broker.exit was emitted exactly once.
+            journal = [json.loads(ln) for ln in sess.log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            assert journal and all(ts_ms_re.match(e.get("ts") or "") for e in journal), journal[:5]
+            exits = [e for e in journal if e.get("type") == "broker.exit"]
+            assert len(exits) == 1 and exits[0].get("reason") == "idle", exits
+
+            # Verify start arguments for the 3 processes (fresh -> resumed on model switch -> fresh after poison).
+            starts = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()
+                      if json.loads(ln)["kind"] == "start"]
+            assert len(starts) == 3, starts
+            assert starts[0]["conv"] is None and starts[0]["model"] == "gemini-a"
+            assert starts[1]["conv"] == conv1 and starts[1]["model"] == "gemini-b"
+            assert starts[2]["conv"] is None and starts[2]["model"] == "gemini-b"
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            cfg.SESSION_DIR = saved_dir
+            cfg.AI_LABS = saved_labs
+            agy.AGY = saved_agy
+            agy.login_state = saved_login
+
+
 def test_split_rules_and_sync_instructions() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         ws = Path(tmp) / "alpha"
