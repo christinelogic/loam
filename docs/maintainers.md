@@ -207,13 +207,16 @@ foreign-authored commit and the push gate keeps zero carve-outs:
   non-opener GitHub commit author, or missing/mismatched DCO+CLA (skipping
   merge commits via one shared rule in `lib/loam_pr_terms.py`) is refused
   before merge. Before calling GitHub's merge API, `bin/loam-accept-pr` reads
-  GitHub's test merge commit (`merge_commit_sha`, requiring exact parents
-  `[expected_main, head_sha]`) and verifies that every path differing between
-  `expected_main`'s tree and test merge tree `T` is in the reviewed manifest
-  with exact mode and blob SHA matching `head` (or a reviewed deletion). Any
-  three-way merge in the same file, rename over a `main`-edited file, or file
-  moved by a directory rename is refused pre-merge as `state="needs_update"`
-  with nothing merged and no hold.
+  the local `expected_main` tree via inert `git ls-tree -r -z`, checks that
+  `main` touched neither any PR path nor any parent directory of PR files (and
+  that `head_tree` vs `merge_base` has no changes outside the manifest),
+  self-checks its pure-Python tree hash against `expected_main^{tree}`, and
+  deterministically computes the exact expected post-squash tree SHA-1 `T`
+  (without depending on GitHub's asynchronously cached `merge_commit_sha`,
+  which can lag `main` for 45+ seconds after a merge). Any three-way merge in
+  the same file, rename over a `main`-edited file, file/directory collision, or
+  file resurrecting a renamed/deleted directory is refused pre-merge as
+  `state="needs_update"` with nothing merged and no hold.
 - **One squash commit on GitHub:** Under the live lock (using
   `lib/loam_worktree.canonical(project)` for the repository root and
   `canonical_ready` for local cleanliness/readiness), after verifying pinned

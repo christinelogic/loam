@@ -155,8 +155,6 @@ def _sample_pr(
     commit_author_email: str = "200+ada-sample@users.noreply.github.com",
     include_dco: bool = True, include_cla: bool = True,
     extra_commits: list[dict] | None = None,
-    test_merge_parents: list[str] | None = None,
-    expected_tree_override: tuple[str, dict[str, dict[str, str]]] | None = None,
     head_tree_override: dict[str, dict[str, str]] | None = None,
     mb_tree_override: dict[str, dict[str, str]] | None = None,
     wf_runs: list[dict] | None = None, run_jobs: list[dict] | None = None,
@@ -165,7 +163,6 @@ def _sample_pr(
     mb = merge_base_sha or main_sha
     f_add = {"hello.txt": (b"hello world\n", "100644")} if files_add is None else files_add
     del_p = delete_paths or []
-    main_tree = _tree_map_from_repo(canonical, "main")
     mb_tree = mb_tree_override if mb_tree_override is not None else _tree_map_from_repo(canonical, mb)
     if head_tree_override is not None:
         head_tree = head_tree_override
@@ -175,10 +172,7 @@ def _sample_pr(
             head_tree.pop(dp, None)
         for p, (data, mode) in f_add.items():
             head_tree[p] = {"mode": mode, "type": "blob", "sha": _blob_sha(data)}
-    if expected_tree_override is not None:
-        exp_tree_sha, exp_tree_map = expected_tree_override
-    else:
-        exp_tree_sha, exp_tree_map = _compute_expected_tree_sha(origin, files=f_add, delete_paths=del_p)
+    exp_tree_sha, _ = _compute_expected_tree_sha(origin, files=f_add, delete_paths=del_p)
 
     if compare_files is None:
         compare_files = []
@@ -189,8 +183,6 @@ def _sample_pr(
         for dp in del_p:
             compare_files.append({"filename": dp, "status": "removed", "additions": 0, "deletions": 1, "changes": 1, "patch": "@@ -1 +0,0 @@\n-old"})
 
-    tm_sha = "c" * 40
-    tm_parents = test_merge_parents if test_merge_parents is not None else [main_sha, head_sha]
     trailers = []
     if include_dco:
         trailers.append(f"Signed-off-by: {commit_author_name} <{commit_author_email}>")
@@ -200,7 +192,7 @@ def _sample_pr(
     pr_obj = {
         "number": 7, "state": "open", "draft": False, "merged": False,
         "title": title, "author_association": "NONE", "changed_files": len(compare_files),
-        "mergeable": True, "mergeable_state": "clean", "merge_commit_sha": tm_sha,
+        "mergeable": True, "mergeable_state": "clean",
         "user": {"login": opener, "type": "User"},
         "base": {"ref": "main", "sha": main_sha, "repo": {"full_name": "sam-owner/demo"}},
         "head": {"ref": "fix-greeting", "sha": head_sha, "repo": {"full_name": f"{opener}/demo"}},
@@ -220,11 +212,10 @@ def _sample_pr(
             {"id": 2, "name": "App tests (npm test)", "head_sha": head_sha, "status": "completed", "conclusion": "success"},
             {"id": 3, "name": "Runtime tests (tests/run-all)", "head_sha": head_sha, "status": "completed", "conclusion": "success"},
         ]
-    trees = {head_sha: head_tree, mb: mb_tree, main_sha: main_tree, exp_tree_sha: exp_tree_map}
+    trees = {head_sha: head_tree, mb: mb_tree}
     return {
         "pr": pr_obj, "mb": mb, "files": compare_files, "trees": trees, "commits": commits,
-        "wf_runs": wf_runs, "run_jobs": run_jobs, "tm_sha": tm_sha,
-        "tm_parents": tm_parents, "exp_tree_sha": exp_tree_sha,
+        "wf_runs": wf_runs, "run_jobs": run_jobs, "exp_tree_sha": exp_tree_sha,
     }
 
 
@@ -238,9 +229,6 @@ def _make_gh(fx: dict, *, on_merge=None, on_pr_get=None, squash_author_login: st
             if on_pr_get:
                 on_pr_get()
             return 200, dict(pr_obj), ""
-        if f"/git/commits/{fx['tm_sha']}" in ep and method == "GET":
-            return 200, {"sha": fx["tm_sha"], "parents": [{"sha": p} for p in fx["tm_parents"]],
-                         "tree": {"sha": fx["exp_tree_sha"]}}, ""
         if "/compare/" in ep and method == "GET":
             return 200, {"merge_base_commit": {"sha": fx["mb"]}, "files": fx["files"]}, ""
         if "/git/trees/" in ep and method == "GET":
@@ -465,15 +453,12 @@ try:
           r_ok["ok"] and r_ok["state"] == "landed" and not wt.sync_hold_path(c_m1).exists()
           and _git(c_m1, "rev-parse", "main^{tree}") == fx_ok["exp_tree_sha"] and thanks_m1 == ["Thanks!"], r_ok)
 
-    # 4b. Behind main in SAME file (3-way merge produces new blob != head_blob) -> refused pre-merge as needs_update!
+    # 4b. Behind main in SAME file (3-way merge) -> refused pre-merge as needs_update with ZERO PUT /merge!
     pr_app = b"line 1\nline 2\nline 3\nline 4\nLINE 5 BY PR\n"
-    merged_3way = b"LINE 1 BY MAIN\nline 2\nline 3\nline 4\nLINE 5 BY PR\n"
-    t3_sha, t3_map = _compute_expected_tree_sha(o_m1, files={"app.txt": (merged_3way, "100644")})
     fx_3w = _sample_pr(
         c_m1, o_m1, head_sha="4" * 40, merge_base_sha=orig_main,
         files_add={"app.txt": (pr_app, "100644")},
         compare_files=[{"filename": "app.txt", "status": "modified", "changes": 2, "patch": "@@ -5 +5 @@\n-line 5\n+LINE 5 BY PR"}],
-        expected_tree_override=(t3_sha, t3_map),
     )
     ga_3w, gp_3w = _make_gh(fx_3w, on_merge=None)  # asserts PUT /merge is NEVER called!
     r_3w = pa.carry_over_pr(7, expected_head_sha="4" * 40, expected_title=fx_3w["pr"]["title"], config_path=cfg_on,
@@ -482,14 +467,12 @@ try:
           not r_3w["ok"] and r_3w["state"] == "needs_update" and r_3w["code"] == "needs_update"
           and not wt.sync_hold_path(c_m1).exists(), r_3w)
 
-    # 4c. Rename over file main edited -> T has main's edit at new name (!= head_blob) -> refused pre-merge!
-    t_ren_sha, t_ren_map = _compute_expected_tree_sha(o_m1, files={"app_renamed.txt": (b"LINE 1 BY MAIN\nline 2\nline 3\nline 4\nline 5\n", "100644")}, delete_paths=["app.txt"])
+    # 4c. Rename over file main edited -> refused pre-merge as needs_update!
     orig_app = b"line 1\nline 2\nline 3\nline 4\nline 5\n"
     fx_ren = _sample_pr(
         c_m1, o_m1, head_sha="5" * 40, merge_base_sha=orig_main,
         files_add={"app_renamed.txt": (orig_app, "100644")}, delete_paths=["app.txt"],
         compare_files=[{"filename": "app_renamed.txt", "previous_filename": "app.txt", "status": "renamed", "changes": 0, "patch": None}],
-        expected_tree_override=(t_ren_sha, t_ren_map),
     )
     ga_ren, gp_ren = _make_gh(fx_ren, on_merge=None)
     r_ren = pa.carry_over_pr(7, expected_head_sha="5" * 40, expected_title=fx_ren["pr"]["title"], config_path=cfg_on,
@@ -497,43 +480,56 @@ try:
     check("Move 1: rename over file main edited refused pre-merge as needs_update",
           not r_ren["ok"] and r_ren["state"] == "needs_update", r_ren)
 
-    # 4d. File added under directory main renamed -> refused whether GitHub moves it to dirB/ OR resurrects dirA/!
-    t_dir_sha, t_dir_map = _compute_expected_tree_sha(o_m1, files={"dirB/new.txt": (b"hi\n", "100644")})
-    fx_dir = _sample_pr(
-        c_m1, o_m1, head_sha="6" * 40, merge_base_sha=orig_main,
-        files_add={"dirA/new.txt": (b"hi\n", "100644")}, expected_tree_override=(t_dir_sha, t_dir_map),
-    )
-    ga_dir, gp_dir = _make_gh(fx_dir, on_merge=None)
-    r_dir = pa.carry_over_pr(7, expected_head_sha="6" * 40, expected_title=fx_dir["pr"]["title"], config_path=cfg_on,
-                             project=p_m1, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_dir, gh_paginated_fn=gp_dir)
-    check("Move 1: file moved by directory rename refused pre-merge as needs_update",
-          not r_dir["ok"] and r_dir["state"] == "needs_update", r_dir)
-
-    # 4d2. Empirical GitHub behavior: GitHub does NOT move olddir/new.txt -> newdir/; vanished-dir guard STILL refuses pre-merge!
+    # 4d. File added under directory main renamed (olddir/ -> newdir/) refused pre-merge as needs_update!
     mb_vd = {"olddir/a.txt": {"mode": "100644", "type": "blob", "sha": "1" * 40}}
     main_vd = {"newdir/a.txt": {"mode": "100644", "type": "blob", "sha": "1" * 40}}
-    exp_vd = {**main_vd, "olddir/new.txt": {"mode": "100644", "type": "blob", "sha": "2" * 40}}
-    ok_vd, code_vd, _ = pa.verify_expected_tree_matches_manifest(
-        main_vd, exp_vd,
+    ok_vd, code_vd, _, _ = pa.verify_and_build_expected_tree_sha(
+        main_vd, mb_vd,
         {"added_or_mod": {"olddir/new.txt": {"head_mode": "100644", "head_blob": "2" * 40}},
          "deleted": set(), "all_paths": {"olddir/new.txt"}},
-        mb_tree=mb_vd,
     )
     check("Move 1: file resurrecting vanished/renamed directory (olddir/ -> newdir/) refused pre-merge as needs_update",
           not ok_vd and code_vd == "needs_update", (ok_vd, code_vd))
 
-    # 4e. Stale test merge commit parents -> refused pre-merge as merge_preview_stale!
-    old_poll = pa.MERGEABLE_POLL_ATTEMPTS
-    pa.MERGEABLE_POLL_ATTEMPTS = 1
-    try:
-        fx_st = _sample_pr(c_m1, o_m1, head_sha="7" * 40, test_merge_parents=[orig_main, "7" * 40])
-        ga_st, gp_st = _make_gh(fx_st, on_merge=None)
-        r_st = pa.carry_over_pr(7, expected_head_sha="7" * 40, expected_title=fx_st["pr"]["title"], config_path=cfg_on,
-                                project=p_m1, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_st, gh_paginated_fn=gp_st)
-        check("Move 1: stale test merge commit (parents != [expected_main, head]) refused as merge_preview_stale",
-              not r_st["ok"] and r_st["code"] == "merge_preview_stale", r_st)
-    finally:
-        pa.MERGEABLE_POLL_ATTEMPTS = old_poll
+    # 4d2. File/dir collision (main has file `collide`, PR adds `collide/child.txt`) refused pre-merge as needs_update!
+    ok_col, code_col, _, _ = pa.verify_and_build_expected_tree_sha(
+        {"collide": {"mode": "100644", "type": "blob", "sha": "1" * 40}},
+        {},
+        {"added_or_mod": {"collide/child.txt": {"head_mode": "100644", "head_blob": "2" * 40}},
+         "deleted": set(), "all_paths": {"collide/child.txt"}},
+    )
+    check("Move 1: file/directory path collision refused pre-merge as needs_update",
+          not ok_col and code_col == "needs_update", (ok_col, code_col))
+
+    # 4e. Pure-Python compute_tree_sha matches real git tree SHA (including git dir sort order foo-bar < foo.txt < foo/)
+    #     AND tree hash self-check mismatch refuses as tree_hash_mismatch!
+    _push_commit_to_origin(o_m1, files={
+        "foo-bar": (b"dash\n", "100644"), "foo.txt": (b"dot\n", "100644"), "foo/z.txt": (b"dir\n", "100755"),
+    }, title="Sort edge", message="Sort edge")
+    pa._fetch_origin_main(c_m1); pa._inert_git(c_m1, "merge", "--ff-only", "refs/remotes/origin/main")
+    m1_tmap = pa._local_tree_map(c_m1, "main")
+    m1_git_tree = _git(c_m1, "rev-parse", "main^{tree}")
+    check("Move 1: compute_tree_sha matches git rev-parse main^{tree} with tricky dir/file sort order and 100755 mode",
+          pa.compute_tree_sha(m1_tmap) == m1_git_tree, (pa.compute_tree_sha(m1_tmap), m1_git_tree))
+    ok_self, code_self, _, _ = pa.verify_and_build_expected_tree_sha(
+        m1_tmap, m1_tmap,
+        {"added_or_mod": {"fresh.txt": {"head_mode": "100644", "head_blob": "2" * 40}},
+         "deleted": set(), "all_paths": {"fresh.txt"}},
+        expected_main_tree_sha="0" * 40,
+    )
+    check("Move 1: compute_tree_sha self-check mismatch refuses pre-merge as tree_hash_mismatch",
+          not ok_self and code_self == "tree_hash_mismatch", (ok_self, code_self))
+    # Hidden file difference omitted from compare.files refused as tree_mismatch
+    ok_hd, code_hd, _, _ = pa.verify_and_build_expected_tree_sha(
+        m1_tmap, m1_tmap,
+        {"added_or_mod": {"fresh.txt": {"head_mode": "100644", "head_blob": "2" * 40}},
+         "deleted": set(), "all_paths": {"fresh.txt"}},
+        head_tree={**m1_tmap, "fresh.txt": {"mode": "100644", "type": "blob", "sha": "2" * 40},
+                   "sneaky.txt": {"mode": "100644", "type": "blob", "sha": "3" * 40}},
+        expected_main_tree_sha=m1_git_tree,
+    )
+    check("Move 1: head_tree difference outside manifest refused as tree_mismatch",
+          not ok_hd and code_hd == "tree_mismatch", (ok_hd, code_hd))
 
     # 4f. Post-merge tree tamper caught by single tree SHA equality -> holds & tells bo once; second resolve_hold does NOT re-tell!
     o_tm, c_tm, p_tm = _init_loam_pair("m1-tamper")

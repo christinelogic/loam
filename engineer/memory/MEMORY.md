@@ -4274,14 +4274,19 @@ listener for immediate notification in an open page.
       `wt.sync_hold_path` returns `None` when no real `.git` dir/pointer exists
       (never a working-tree path), and tests exercise the real `Project(..., platform=True)`
       and CLI `LOAM_CONFIG` path so canonical regressions fail tests immediately.
-    - No three-way merges: pre-merge reads GitHub's test merge commit
-      (`pr.merge_commit_sha`, requiring exact parents `[expected_main, head_sha]`)
-      and verifies every differing path in tree `T` matches the reviewed manifest
-      (mode + head blob, or reviewed deletion), refusing 3-way merges, renames
-      over `main`-edited files, and directory-rename moves pre-merge as
-      `needs_update`. Post-merge checks only `origin/main == merge_sha`, sole
-      parent `expected_main`, and `merge_sha^{tree} == expected_tree_sha`.
-      GitHub-written squash author/co-author metadata never raises a hold.
+    - No three-way merges: GitHub's `pr.merge_commit_sha` cache lags 45+ seconds
+      after `main` moves (breaking sequential accepts) and GitHub's merge engine
+      does not do directory rename detection (resurrecting `olddir/` files).
+      Pre-merge now reads local `expected_main` via inert `git ls-tree -r -z`,
+      verifies `head_tree` vs `mb_tree` has no unlisted changes, refuses any
+      path `main` touched (`main_tree.get(p) != mb_tree.get(p)`) or vanished
+      parent directory (`(_parent_dirs(mb_tree) - _parent_dirs(main_tree)) &
+      _parent_dirs(added_or_mod)`) or file/dir collision pre-merge as
+      `needs_update`, self-checks `compute_tree_sha(main_tree) == expected_main^{tree}`,
+      and computes exact post-squash tree SHA-1 `T`. Post-merge checks only
+      `origin/main == merge_sha`, sole parent `expected_main`, and
+      `merge_sha^{tree} == T`. GitHub-written squash author/co-author metadata
+      never raises a hold.
     - Self-finishing hold journal (`resolve_hold`, called on the 5-minute
       `loam_results.kick_all()` sweep as a single `stat()` when clear): definite
       refusals (405/409/422, rate-limit 403) proven unmerged clear immediately;
