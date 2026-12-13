@@ -1699,7 +1699,7 @@ def upload(root: str, raw_folder: str | None, part: dict) -> dict:
         try:
             if b"\x00" in data:
                 raise UnicodeDecodeError("utf-8", data, 0, 1, "NUL")
-            text = data.decode("utf-8").removeprefix("﻿")
+            text = data.decode("utf-8").removeprefix("\ufeff")
         except UnicodeDecodeError:
             raise FilesError(415, f"{name} is not UTF-8 text; a Markdown note "
                                   f"is") from None

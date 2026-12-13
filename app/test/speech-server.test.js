@@ -822,7 +822,7 @@ test('isListenable accepts short words and rejects emoji, punctuation, cards, im
   for (const yes of ['Yes.', '42', '50%', '👍 Done!', 'Pick one:\n\n```card\n<button>2pm</button>\n```', 'See below:\n\n![Shot](a.png)']) {
     assert.equal(isListenable(yes), true, `expected listenable: ${JSON.stringify(yes)}`)
   }
-  for (const no of ['', '   ', '👍', '🎉 ✨', '1️⃣', '...', '---', '~~never mind~~',
+  for (const no of ['', '   ', '👍', '🎉 ✨', '1\uFE0F⃣', '...', '---', '~~never mind~~',
     '```card Pick a time\n<button>2pm</button>\n```',
     '[Read aloud](https://loam.example/?modal=market&listing=read-aloud)',
     '[Foundry](https://loam.example/?modal=market&install=https%3A%2F%2Fgithub.com%2Fo%2Fr)',

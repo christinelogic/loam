@@ -459,7 +459,7 @@ export const TOOLS = [
   { kind: 'italic', label: 'I', title: 'Italic' },
   { kind: 'list', glyph: 'list', title: 'List' },
   { kind: 'task', glyph: 'task', title: 'Task' },
-  { kind: 'link', label: '🔗︎', title: 'Link' },
+  { kind: 'link', label: '🔗\uFE0E', title: 'Link' },
   { kind: 'wikilink', label: '[[ ]]', title: 'Link to a note' },
   { kind: 'code', label: '</>', title: 'Code' },
   { kind: 'quote', label: '❝', title: 'Quote' },

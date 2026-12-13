@@ -40,8 +40,8 @@ def safe(text: str) -> str:
     text = "`".join(p if i % 2 else p.replace("<", "&lt;").replace(">", "&gt;") for i, p in enumerate(parts))
     if len(parts) % 2 == 0:  # an unclosed span: no span at all
         text = text.replace("`", "'")
-    text = re.sub(r"@(?=[A-Za-z0-9])", "@​", text)
-    return text.replace("![", "!​[")
+    text = re.sub(r"@(?=[A-Za-z0-9])", "@\u200b", text)
+    return text.replace("![", "!\u200b[")
 
 
 def final(decision: dict, verdict: dict | None) -> tuple[str, list[str]]:

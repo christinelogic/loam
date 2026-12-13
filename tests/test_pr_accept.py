@@ -1747,8 +1747,40 @@ def test_eighth_review_protections():
               (rc, ok_good, ok_bad_sha, ok_bad_parent, ok_bad_tree))
 
 
+def test_tracked_tree_has_no_refused_chars() -> None:
+    """Guard against drift: no tracked non-vendored text file holds a char refused by PR accept."""
+    repo_root = Path(__file__).resolve().parent.parent
+    p = subprocess.run(["git", "-C", str(repo_root), "ls-files", "-z"], capture_output=True, check=False)
+    if p.returncode != 0:
+        check("tracked-tree guard: git ls-files succeeded", False, p.stderr.decode("utf-8", "replace"))
+        return
+    hits: list[tuple[str, list[str]]] = []
+    for raw_path in p.stdout.split(b"\x00"):
+        if not raw_path:
+            continue
+        rel = raw_path.decode("utf-8", errors="surrogateescape")
+        if "vendor" in Path(rel).parts:
+            continue
+        fpath = repo_root / rel
+        if fpath.is_symlink() or not fpath.is_file():
+            continue
+        data = fpath.read_bytes()
+        if b"\x00" in data:
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        bad = pa.find_disallowed_chars(text, allow_tab_lf=True, allow_cr=False)
+        if bad:
+            hits.append((rel, bad))
+    check("tracked-tree guard: zero non-vendored tracked text files hold a PR-refused character or CR",
+          hits == [], hits)
+
+
 def main() -> int:
     groups = [
+        test_tracked_tree_has_no_refused_chars,
         test_eighth_review_protections,
         test_seventh_review_protections,
         test_kill_at_every_critical_line,

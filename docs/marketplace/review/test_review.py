@@ -252,7 +252,7 @@ check("a mechanical refusal stays one whatever the verdict", decide.final({"acti
       "refuse")
 check("a comment cannot mention, embed or inject",
       decide.safe("@team <img src=x> ![p](https://t.example/p.png)"),
-      "@​team &lt;img src=x&gt; !​[p](https://t.example/p.png)")
+      "@\u200bteam &lt;img src=x&gt; !\u200b[p](https://t.example/p.png)")
 
 # -- Loam release pin resolution (never a branch) ---------------------------------
 ls_out = "\n".join([

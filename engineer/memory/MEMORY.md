@@ -4433,3 +4433,18 @@ listener for immediate notification in an open page.
   journal event while keeping `last_event_at` at whole-second UTC ISO for `strptime` callers.
   `Session._handle()` tracks `_process_turns` so non-cost providers (Codex, Antigravity)
   report `process_start: false` on warm turns instead of staying `true` forever.
+
+## 2026-12-13 — PR-accept character rule stays aligned with the tracked tree
+
+- **Tracked-tree character guard (`tests/test_pr_accept.py:test_tracked_tree_has_no_refused_chars`):**
+  Because `lib/loam_pr_accept.py` validates every line of a PR patch (including context lines)
+  against `_is_disallowed_char`, any literal BOM (`U+FEFF`), zero-width space (`U+200B`),
+  variation selector (`U+FE0E`/`U+FE0F`), or CR sitting in a tracked source file would cause
+  adjacent contributor PRs to be refused for bytes the author did not add. All seven
+  non-vendored tracked files (`lib/loam_files.py`, `lib/loam_plugins.py`, `app/public/files.js`,
+  `app/test/speech-server.test.js`, `docs/marketplace/review/decide.py`,
+  `docs/marketplace/review/test_review.py`, and
+  `docs/marketplace/review/proof/cases/quick-emoji/page/main.js`) now express those characters
+  as escapes (`\ufeff`, `\u200b`, `\uFE0E`, `\uFE0F`), while vendored third-party files under
+  `vendor/` (`plugins/comments/page/vendor/codemirror.js`) are excluded. The tree guard runs
+  as part of `tests/test_pr_accept.py` in CI so the rule and the repository cannot drift apart.

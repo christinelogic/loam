@@ -216,7 +216,7 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
 
     The frontmatter sits between a first line ``---`` and the next line
     ``---`` (or ``...``). It must be a mapping."""
-    text = text.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n")
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
     if not lines or lines[0].rstrip() != "---":
         raise ManifestError("PLUGIN.md does not begin with a `---` line, so it "

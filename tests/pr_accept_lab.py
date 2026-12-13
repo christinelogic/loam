@@ -270,6 +270,8 @@ def route(s, method, ep, payload, accept):
         return (200, pr_obj(s, m.group(1))) if m.group(1) in s["prs"] else (404, {"message": "Not Found"})
     if m and method == "PATCH" and m.group(1) in s["prs"]:
         pr = s["prs"][m.group(1)]
+        if isinstance(payload, dict) and isinstance(payload.get("title"), str):
+            pr["title"] = payload["title"]
         if isinstance(payload, dict) and payload.get("state") in ("open", "closed"):
             pr["state"] = payload["state"]
             if payload["state"] == "open":
