@@ -41,6 +41,7 @@ import loam_transcript
 import loam_waiters
 
 now_iso = cfg.now_iso
+now_iso_ms = cfg.now_iso_ms
 
 # What a status means, and it is the page's whole vocabulary for a session:
 #
@@ -832,6 +833,7 @@ class Session:
         # This is the process boundary, and it is the only thing that knows
         # where the CLI's running cost total starts over. See _cost_delta.
         self._process_cost = None
+        self._process_turns = 0
         self.images_tool = self.has_images_tool()
         self.proc = await asyncio.create_subprocess_exec(
             *first_to_go(self.argv(resume)),
@@ -887,6 +889,10 @@ class Session:
             return BrokerError(
                 409, f"session {self.id} was unloaded ({self._stop_reason})",
                 {"reclaimed": self._stop_reason})
+        if not self._stop_requested and self.state == "exited":
+            return BrokerError(
+                409, f"session {self.id} is not running",
+                {"exited": True})
         return BrokerError(409, f"session {self.id} is not running")
 
     async def send_message(self, text: str,
@@ -1152,7 +1158,9 @@ class Session:
         # this one. A working session whose last event was twenty minutes ago
         # is a different thing from one that is mid-sentence, and a spinner
         # cannot say which.
-        self.last_event_at = now_iso()
+        ts = now_iso_ms()
+        event.setdefault("ts", ts)
+        self.last_event_at = ts[:19] + "Z"
         try:
             self._append(event)
         except OSError as exc:
@@ -1397,6 +1405,13 @@ class Session:
             obj["context"] = dict(context)
             # Point 5 of the brief: what the envelope reports, per turn, kept
             # where the listing can read it without parsing the event log.
+            total_cost = obj.get("total_cost_usd")
+            has_cost = (isinstance(total_cost, (int, float))
+                        and not isinstance(total_cost, bool))
+            process_start = (
+                self._process_cost is None if has_cost else self._process_turns == 0
+            )
+            self._process_turns += 1
             turn_record = {
                 "ts": now_iso(),
                 "session_id": obj.get("session_id"),
@@ -1404,9 +1419,9 @@ class Session:
                 "model": self._turn_model,
                 "duration_ms": obj.get("duration_ms"),
                 "num_turns": obj.get("num_turns"),
-                "total_cost_usd": obj.get("total_cost_usd"),
-                "process_start": self._process_cost is None,
-                "cost_delta_usd": self._cost_delta(obj.get("total_cost_usd")),
+                "total_cost_usd": total_cost,
+                "process_start": process_start,
+                "cost_delta_usd": self._cost_delta(total_cost),
                 "context": context,
                 "usage": obj.get("usage"),
                 "permission_denials": obj.get("permission_denials"),
@@ -1595,6 +1610,7 @@ class Session:
         return round(float(total) - previous, 10)
 
     _process_cost: float | None = None   # the previous turn's total, THIS process
+    _process_turns: int = 0              # completed turns in THIS process
 
     def _cost_bases(self) -> set[float]:
         """Return zero and the final total from each earlier process. Older records mark a
@@ -1661,7 +1677,7 @@ class Session:
             self._turn_active = False
             self._last_result_ok = False
         exit_event = {"type": "broker.exit", "session_id": self.id,
-                      "exit_code": self.exit_code, "ts": now_iso()}
+                      "exit_code": self.exit_code, "ts": now_iso_ms()}
         if self._stop_reason:
             exit_event["reason"] = self._stop_reason
         await self.emit(exit_event)
@@ -2092,6 +2108,7 @@ class CodexSession(Session):
         self._clear_background()
         self.last_activity = time.time()
         self._process_cost = None
+        self._process_turns = 0
         self.images_tool = self.has_images_tool()
         self.proc = await asyncio.create_subprocess_exec(
             *first_to_go(self.argv(resume)), cwd=str(self.workspace),
@@ -2948,22 +2965,186 @@ class CodexSession(Session):
 
 
 class AntigravitySession(Session):
-    """Launch one Antigravity process per turn. Resume the provider's conversation ID on
-    later turns and translate the stream into session events. Between turns the session
-    has no resident process.
+    """Keep one warm Antigravity headless process (``--input-format stream-json``)
+    per active session and translate its NDJSON stream into session events.
+    Resumes ``self.thread_id`` (the provider's conversation ID) across idle
+    unloads, restarts, and model/config recycles.
     """
 
+    STARTUP_TIMEOUT_S = 45.0
+    STOP_STDIN_GRACE_S = 1.0
     TURN_EXIT_GRACE_S = 5.0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.provider = "antigravity"
         self._agy = agy.Translator(self.id)
-        self._turn_task: asyncio.Task | None = None
+        self._proc_model: str | None = None
+        self._proc_effort: str | None = None
+        self._proc_config_sig: tuple | None = None
+        self._proc_needs_restart = False
+        self._proc_detached: dict[str, bool] = {"value": False}
+        self._cached_init: dict | None = None
+        self._init_ready: asyncio.Event | None = None
+        self._init_error: str | None = None
+        self._turn_previews: tempfile.TemporaryDirectory | None = None
+        self._exit_emitted = False
+        self._dispatching_turn = False
+        self._turn_saw_event = False
+        self._turn_retried = False
+        self._turn_resend: tuple[str, list[Path], bool] | None = None
 
     def is_live(self) -> bool:
         return (self.state == "running" and not self._stop_requested
                 and self.proc is not None and self.proc.returncode is None)
+
+    def has_images_tool(self) -> bool:
+        try:
+            return "images" in json.loads(
+                (self.workspace / agy.MCP_FILE).read_text(encoding="utf-8")
+            ).get("mcpServers", {})
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def _extra_dirs(self) -> list[Path]:
+        extra_dirs = agy.skill_dirs(self.workspace)
+        if cfg.LARGE_FILES_ROOT.is_dir():
+            large_resolved = cfg.LARGE_FILES_ROOT.resolve()
+            if large_resolved not in extra_dirs:
+                extra_dirs.append(large_resolved)
+        return extra_dirs
+
+    def _config_signature(self, extra_dirs: list[Path]) -> tuple:
+        def _stat(rel: str) -> tuple[int, int] | None:
+            try:
+                st = (self.workspace / rel).stat()
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+        return (
+            _stat(agy.MCP_FILE),
+            _stat(agy.HOOKS_FILE),
+            tuple(str(d) for d in extra_dirs),
+        )
+
+    def _cleanup_previews(self) -> None:
+        previews = self._turn_previews
+        self._turn_previews = None
+        if previews is not None:
+            try:
+                previews.cleanup()
+            except OSError:
+                pass
+
+    async def _close_process(self, proc, task: asyncio.Task | None,
+                             detached: dict[str, bool], *,
+                             grace_s: float | None = None) -> None:
+        """Detach and terminate one Antigravity process cleanly without ending
+        the session (used when recycling for a model/config change or poisoned
+        conversation, or cleaning up a failed startup)."""
+        detached["value"] = True
+        if self.proc is proc:
+            self.proc = None
+        if self.stdout_task is task:
+            self.stdout_task = None
+        if proc is not None and proc.returncode is None:
+            wait_s = self.STOP_STDIN_GRACE_S if grace_s is None else grace_s
+            if wait_s > 0 and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    async with asyncio.timeout(wait_s):
+                        await proc.wait()
+                except TimeoutError:
+                    pass
+            if proc.returncode is None:
+                codex.kill_group(proc.pid, signal.SIGTERM)
+                try:
+                    async with asyncio.timeout(5.0):
+                        await proc.wait()
+                except TimeoutError:
+                    if proc.returncode is None:
+                        codex.kill_group(proc.pid)
+                        try:
+                            async with asyncio.timeout(2.0):
+                                await proc.wait()
+                        except TimeoutError:
+                            pass
+        if task is not None and not task.done():
+            try:
+                async with asyncio.timeout(2.0):
+                    await task
+            except (TimeoutError, asyncio.CancelledError):
+                task.cancel()
+
+    async def _spawn_process(self, resume_id: str | None, *,
+                             extra_dirs: list[Path] | None = None) -> None:
+        await asyncio.to_thread(agy.write_instructions, self.workspace)
+        if extra_dirs is None:
+            extra_dirs = await asyncio.to_thread(self._extra_dirs)
+        config_sig = self._config_signature(extra_dirs)
+        resolved_model, resolved_effort = agy.resolve_variant(
+            self.model, self.effort)
+        env = agy.env()
+        env["CLAUDE_PROJECT_DIR"] = str(self.workspace)
+        env.pop("LOAM_WAKE", None)
+        self._apply_thread_env(env)
+        env[loam_transcript.SURFACE_ENV_VAR] = loam_transcript.SURFACE_LOAM_UI
+
+        translator = agy.Translator(self.id)
+        translator.model = resolved_model or self.model
+        translator.conversation_id = resume_id
+        init_ready = asyncio.Event()
+        detached = {"value": False}
+
+        self._agy = translator
+        self._cached_init = None
+        self._init_ready = init_ready
+        self._init_error = None
+        self._process_cost = None
+        self._process_turns = 0
+        self.images_tool = self.has_images_tool()
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *first_to_go(agy.stream_argv(resume_id, self.model,
+                                             self.effort,
+                                             extra_dirs=extra_dirs)),
+                cwd=str(self.workspace),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env, start_new_session=True, limit=16 * 1024 * 1024)
+        except OSError as exc:
+            raise BrokerError(502, f"Antigravity could not start: {exc}") from None
+
+        self.proc = proc
+        self._proc_detached = detached
+        self._proc_model = resolved_model
+        self._proc_effort = resolved_effort
+        self._proc_config_sig = config_sig
+        self._proc_needs_restart = False
+        task = asyncio.create_task(
+            self._pump_stdout_proc(proc, translator, init_ready, detached))
+        self.stdout_task = task
+        asyncio.create_task(self._pump_stderr(proc))
+
+        try:
+            async with asyncio.timeout(self.STARTUP_TIMEOUT_S):
+                await init_ready.wait()
+        except TimeoutError:
+            await self._close_process(proc, task, detached, grace_s=0.0)
+            raise BrokerError(
+                502,
+                f"Antigravity did not become ready within "
+                f"{int(self.STARTUP_TIMEOUT_S)}s") from None
+
+        if self._init_error is not None or proc.returncode is not None:
+            err = self._init_error or f"agy exited {proc.returncode} during startup"
+            await self._close_process(proc, task, detached, grace_s=0.0)
+            raise BrokerError(502, f"Antigravity failed to start: {err}")
 
     async def start(self, resume: bool = False) -> None:
         if not (self.workspace / "agent.json").is_file():
@@ -2982,15 +3163,24 @@ class AntigravitySession(Session):
         self._stop_reason = None
         self._stopping_event = None
         self._turn_active = False
-        self._turn_task = None
+        self._exit_emitted = False
         self._clear_background()
         self.last_activity = time.time()
         self._process_cost = None
+        self._process_turns = 0
+        resume_id = self.thread_id
+        if resume_id and await asyncio.to_thread(self._conversation_poisoned, resume_id):
+            resume_id = None
+        try:
+            await self._spawn_process(resume_id)
+        except Exception:
+            self.state = "exited"
+            raise
         self.state = "running"
         self.save()
 
-    # Each turn runs in a separate process without an interactive stdin. Queue incoming
-    # messages for the next turn.
+    # ``agy --input-format stream-json`` queues stdin messages written during an
+    # active turn until that turn finishes; it does not steer mid-turn.
     STEERS = False
     _video_preparers = asyncio.Semaphore(2)
 
@@ -2999,17 +3189,32 @@ class AntigravitySession(Session):
                     dispatch_id: str | None = None) -> int | None:
         return None
 
+    async def _write_turn(self, proc, prompt: str) -> None:
+        if proc is None or proc.stdin is None or proc.returncode is not None:
+            raise BrokenPipeError("Antigravity process is not running")
+        payload = (json.dumps(agy.user_input_message(prompt)) + "\n").encode("utf-8")
+        async with self._write_lock:
+            proc.stdin.write(payload)
+            await proc.stdin.drain()
+
     async def send_message(self, text: str,
                            attachments: list[dict] | None = None, *,
                            dispatch_id: str | None = None) -> int:
         if self.state != "running" or self._stop_requested:
             raise self._not_running_error()
-        if (self._turn_active
-                or (self.proc is not None and self.proc.returncode is None)
-                or (self._turn_task is not None and not self._turn_task.done())):
+        if self._turn_active:
             raise BrokerError(409, f"session {self.id} has a turn in flight",
                               {"in_flight": True})
         self._turn_active = True
+        self._dispatching_turn = True
+        try:
+            return await self._send_message_locked(text, attachments, dispatch_id=dispatch_id)
+        finally:
+            self._dispatching_turn = False
+
+    async def _send_message_locked(self, text: str,
+                                   attachments: list[dict] | None = None, *,
+                                   dispatch_id: str | None = None) -> int:
         attachments = attachments or []
         event = {"type": "broker.user_message", "session_id": self.id,
                  "text": text}
@@ -3053,48 +3258,108 @@ class AntigravitySession(Session):
                 else:
                     lines.append("Loam could not make a smaller copy for read_file. "
                                  "Keep the original path available and tell the user if you cannot watch it.")
-        prompt = agy.prompt_arg(self.id, "\n".join(lines))
+        prompt = agy.prompt_arg(self.id, "\n".join(lines),
+                                max_chars=agy.STREAM_MAX_CHARS)
         self.last_activity = time.time()
         if self.title is None:
             self.title = first_words(
                 text or (f"Attached {attachments[0]['name']}"
                          if attachments else ""))
         self.save()
-        env = agy.env()
-        env["CLAUDE_PROJECT_DIR"] = str(self.workspace)
-        env.pop("LOAM_WAKE", None)
-        self._apply_thread_env(env)
-        env[loam_transcript.SURFACE_ENV_VAR] = loam_transcript.SURFACE_LOAM_UI
-        self._agy = agy.Translator(self.id, started_at=time.monotonic())
-        self._agy.model = self.model
-        resume_id = self.thread_id
-        if resume_id and await asyncio.to_thread(self._conversation_poisoned, resume_id):
-            resume_id = None
+
+        extra_dirs = await asyncio.to_thread(self._extra_dirs)
+        config_sig = self._config_signature(extra_dirs)
+        want_model, want_effort = agy.resolve_variant(self.model, self.effort)
+        poisoned = bool(
+            self.thread_id
+            and await asyncio.to_thread(self._conversation_poisoned, self.thread_id)
+        )
+        needs_spawn = (
+            self.proc is None
+            or self.proc.returncode is not None
+            or self.proc.stdin is None
+            or self._proc_needs_restart
+            or poisoned
+            or (want_model, want_effort) != (self._proc_model, self._proc_effort)
+            or config_sig != self._proc_config_sig
+        )
         try:
-            await asyncio.to_thread(agy.write_instructions, self.workspace)
-            extra_dirs = await asyncio.to_thread(agy.skill_dirs, self.workspace)
-            if cfg.LARGE_FILES_ROOT.is_dir():
-                large_resolved = cfg.LARGE_FILES_ROOT.resolve()
-                if large_resolved not in extra_dirs:
-                    extra_dirs.append(large_resolved)
-            self.proc = await asyncio.create_subprocess_exec(
-                *first_to_go(agy.argv(prompt, resume_id, self.model,
-                                      self.effort, extra_dirs=extra_dirs)),
-                cwd=str(self.workspace), stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env=env, start_new_session=True, limit=16 * 1024 * 1024)
-        except OSError as exc:
-            self.proc = None
+            if needs_spawn:
+                if self.proc is not None:
+                    await self._close_process(
+                        self.proc, self.stdout_task, self._proc_detached,
+                        grace_s=self.STOP_STDIN_GRACE_S)
+                if self._stop_requested:
+                    if previews is not None:
+                        previews.cleanup()
+                    self._turn_active = False
+                    raise self._not_running_error()
+                resume_id = None if poisoned else self.thread_id
+                await self._spawn_process(resume_id, extra_dirs=extra_dirs)
+            else:
+                await asyncio.to_thread(agy.write_instructions, self.workspace)
+        except BrokerError as exc:
+            if self._stop_requested:
+                if previews is not None:
+                    previews.cleanup()
+                self._turn_active = False
+                raise
             if previews is not None:
                 previews.cleanup()
+            self._agy.begin_turn(started_at=time.monotonic())
+            await Session._handle(self, self._agy.result(
+                {"status": "ERROR", "error": exc.message}))
+            return event["seq"]
+        except OSError as exc:
+            if previews is not None:
+                previews.cleanup()
+            self._agy.begin_turn(started_at=time.monotonic())
             await Session._handle(self, self._agy.result(
                 {"status": "ERROR", "error": f"Antigravity could not start its turn: {exc}"}))
             return event["seq"]
-        proc = self.proc
-        translator = self._agy
-        self._turn_task = asyncio.create_task(self._pump_turn(proc, translator, previews))
-        self.stdout_task = self._turn_task
-        asyncio.create_task(self._pump_stderr(proc))
+
+        if self._stop_requested:
+            if previews is not None:
+                previews.cleanup()
+            self._turn_active = False
+            raise self._not_running_error()
+
+        self._turn_previews = previews
+        self._turn_saw_event = False
+        self._turn_retried = False
+        self._turn_resend = (prompt, extra_dirs, poisoned)
+        self._agy.begin_turn(started_at=time.monotonic())
+        emitted_init = False
+        if self._cached_init is not None:
+            await Session._handle(self, dict(self._cached_init))
+            emitted_init = True
+        try:
+            await self._write_turn(self.proc, prompt)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # The idle process exited right before we wrote to its stdin:
+            # detach the dead handle and respawn once with the same conversation.
+            if self._stop_requested:
+                self._turn_resend = None
+                self._cleanup_previews()
+                self._turn_active = False
+                raise self._not_running_error()
+            if self.proc is not None:
+                await self._close_process(
+                    self.proc, self.stdout_task, self._proc_detached, grace_s=0.0)
+            try:
+                self._turn_retried = True
+                resume_id = None if poisoned else self.thread_id
+                await self._spawn_process(resume_id, extra_dirs=extra_dirs)
+                self._agy.begin_turn(started_at=time.monotonic())
+                if not emitted_init and self._cached_init is not None:
+                    await Session._handle(self, dict(self._cached_init))
+                await self._write_turn(self.proc, prompt)
+            except (BrokerError, OSError) as exc:
+                self._turn_resend = None
+                self._cleanup_previews()
+                err = exc.message if isinstance(exc, BrokerError) else str(exc)
+                await Session._handle(self, self._agy.result(
+                    {"status": "ERROR", "error": f"Antigravity could not send its turn: {err}"}))
         return event["seq"]
 
     def _conversation_poisoned(self, conversation: str | None) -> bool:
@@ -3110,8 +3375,31 @@ class AntigravitySession(Session):
                 return True
         return False
 
-    async def _pump_turn(self, proc, translator, previews) -> None:
-        pending_result = None
+    async def _finish_exit(self, code: int | None) -> None:
+        if self._exit_emitted:
+            return
+        self._exit_emitted = True
+        self.exit_code = code
+        self.state = "exited"
+        self._unsaved = None
+        self._cleanup_previews()
+        await self.close_pending("ended")
+        self._clear_background()
+        if self._turn_active:
+            self._turn_active = False
+            self._last_result_ok = False
+        exit_event = {"type": "broker.exit", "session_id": self.id,
+                      "exit_code": self.exit_code, "ts": now_iso_ms()}
+        if self._stop_reason:
+            exit_event["reason"] = self._stop_reason
+        await self.emit(exit_event)
+        self.save()
+        for queue in list(self.subscribers):
+            queue.put_nowait(None)
+
+    async def _pump_stdout_proc(self, proc, translator,
+                                init_ready: asyncio.Event,
+                                detached: dict[str, bool]) -> None:
         try:
             assert proc.stdout is not None
             while True:
@@ -3128,6 +3416,31 @@ class AntigravitySession(Session):
                                      "error": "unparsable line from the CLI",
                                      "raw": text[:2000]})
                     continue
+                if detached["value"]:
+                    break
+                kind = obj.get("event") if isinstance(obj, dict) else None
+                if kind == "init":
+                    translated = translator.feed(obj)
+                    if (translator.conversation_id
+                            and self.thread_id != translator.conversation_id):
+                        self.thread_id = translator.conversation_id
+                    if translated:
+                        self._cached_init = translated[0]
+                    if not init_ready.is_set():
+                        init_ready.set()
+                    continue
+                if not init_ready.is_set():
+                    if kind == "result":
+                        raw = obj.get("result") if isinstance(obj.get("result"), dict) else {}
+                        self._init_error = (
+                            raw.get("error") or raw.get("status")
+                            or "Antigravity failed before init"
+                        )
+                        init_ready.set()
+                        break
+                    continue
+                if kind in ("step_update", "result"):
+                    self._turn_saw_event = True
                 try:
                     if obj.get("type") == "broker.exit":
                         await Session._handle(self, obj)
@@ -3137,90 +3450,95 @@ class AntigravitySession(Session):
                             if (translator.conversation_id
                                     and self.thread_id != translator.conversation_id):
                                 self.thread_id = translator.conversation_id
-                            pending_result = event
-                            break
+                            self._turn_resend = None
+                            self._cleanup_previews()
+                            if agy.is_poisoned_result(event):
+                                self._proc_needs_restart = True
                         await Session._handle(self, event)
                 except OSError as exc:
                     print(f"pump: {self.id[:8]}: {exc}", file=sys.stderr,
                           flush=True)
                     if self._unsaved is None:
                         self._unsaved = _not_saved_reason(exc)
-                if pending_result is not None:
-                    break
-            await self._reap_turn(proc, translator, pending_result)
-        finally:
-            if self.proc is proc:
+            code = await proc.wait()
+            if not init_ready.is_set():
+                self._init_error = self._init_error or f"agy exited {code} before init"
+                init_ready.set()
+            if detached["value"] or self.proc is not proc:
+                return
+            if self._dispatching_turn and not self._stop_requested:
+                # The idle process exited right as send_message() began preparing
+                # the next turn. Clear the dead handle without closing the session
+                # or subscribers so send_message() respawns cleanly.
                 self.proc = None
-            cur = asyncio.current_task()
-            if self._turn_task is cur:
-                self._turn_task = None
-            if self.stdout_task is cur:
+                if self.stdout_task is asyncio.current_task():
+                    self.stdout_task = None
+                return
+            if (self._turn_active and not translator.done
+                    and not self._turn_saw_event and not self._turn_retried
+                    and not self._stop_requested
+                    and self._turn_resend is not None):
+                # The dying idle process accepted our stdin write into the kernel
+                # pipe buffer before exiting without reading or starting the turn
+                # (zero step_update/result events). Respawn once and resend safely.
+                self._turn_retried = True
+                prompt, extra_dirs, poisoned = self._turn_resend
+                self.proc = None
+                if self.stdout_task is asyncio.current_task():
+                    self.stdout_task = None
+                try:
+                    resume_id = None if poisoned else self.thread_id
+                    await self._spawn_process(resume_id, extra_dirs=extra_dirs)
+                    if not self._stop_requested:
+                        self._agy.begin_turn(started_at=time.monotonic())
+                        await self._write_turn(self.proc, prompt)
+                        return
+                except (BrokerError, OSError):
+                    pass
+                if self.proc is not None and self._stop_requested:
+                    await self._close_process(
+                        self.proc, self.stdout_task, self._proc_detached, grace_s=0.0)
+            pid = getattr(proc, "pid", None)
+            self.proc = None
+            if self.stdout_task is asyncio.current_task():
                 self.stdout_task = None
-            if self._agy is translator and self._turn_active:
-                self._turn_active = False
-            if previews is not None:
-                previews.cleanup()
+            if not self._stop_requested and self.on_unexpected_exit is not None:
+                try:
+                    self.on_unexpected_exit(self, code, pid)
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._turn_active and not translator.done:
+                final_result = translator.result(
+                    {"status": "INTERRUPTED" if self._stop_requested else "ERROR",
+                     "error": f"agy exited {code} before its result"})
+                if (translator.conversation_id
+                        and self.thread_id != translator.conversation_id):
+                    self.thread_id = translator.conversation_id
+                self._turn_resend = None
+                self._cleanup_previews()
+                await Session._handle(self, final_result)
+            self._turn_resend = None
+            await self._finish_exit(code)
+        finally:
+            if not init_ready.is_set():
+                init_ready.set()
+            if self.proc is proc and proc.returncode is not None:
+                self.proc = None
+            if self.stdout_task is asyncio.current_task():
+                self.stdout_task = None
 
     async def _handle(self, obj: dict) -> None:
         if obj.get("type") == "broker.exit":   # an unparsable line, as is
             await Session._handle(self, obj)
             return
         for event in self._agy.feed(obj):
-            if event.get("type") == "result" and self._agy.conversation_id \
-                    and self.thread_id != self._agy.conversation_id:
-                self.thread_id = self._agy.conversation_id
+            if event.get("type") == "result":
+                if (self._agy.conversation_id
+                        and self.thread_id != self._agy.conversation_id):
+                    self.thread_id = self._agy.conversation_id
+                if agy.is_poisoned_result(event):
+                    self._proc_needs_restart = True
             await Session._handle(self, event)
-
-    async def _reap_turn(self, proc, translator, pending_result: dict | None) -> None:
-        """Wait for a turn's process to exit before emitting its ``result``.
-
-        Holding ``result`` until ``proc`` exits and ``self.proc`` is cleared
-        guarantees the session is idle and ready for a back-to-back queued
-        turn the instant subscribers receive ``result``."""
-        pid = getattr(proc, "pid", None)
-        if pending_result is not None:
-            try:
-                async with asyncio.timeout(self.TURN_EXIT_GRACE_S):
-                    code = await proc.wait()
-            except TimeoutError:
-                if proc.returncode is None:
-                    codex.kill_group(proc.pid, signal.SIGTERM)
-                    try:
-                        async with asyncio.timeout(5.0):
-                            code = await proc.wait()
-                    except TimeoutError:
-                        if proc.returncode is None:
-                            codex.kill_group(proc.pid)
-                        code = await proc.wait()
-                else:
-                    code = proc.returncode
-        else:
-            code = await proc.wait()
-        if not self._stop_requested and self.on_unexpected_exit is not None:
-            try:
-                self.on_unexpected_exit(self, code, pid)
-            except Exception:  # noqa: BLE001
-                pass
-        if self.proc is proc:
-            self.proc = None
-        cur = asyncio.current_task()
-        if self._turn_task is cur:
-            self._turn_task = None
-        if self.stdout_task is cur:
-            self.stdout_task = None
-        final_result = pending_result
-        if final_result is None and not translator.done:
-            final_result = translator.result(
-                {"status": "INTERRUPTED" if self._stop_requested else "ERROR",
-                 "error": f"agy exited {code} before its result"})
-        if final_result is not None:
-            if (translator.conversation_id
-                    and self.thread_id != translator.conversation_id):
-                self.thread_id = translator.conversation_id
-            await Session._handle(self, final_result)
-        else:
-            self._turn_active = False
-            self.save()
 
     async def stop(self, reason: str | None = None) -> None:
         if self._stopping_event is not None:
@@ -3233,31 +3551,39 @@ class AntigravitySession(Session):
         self._stopping_event = asyncio.Event()
         try:
             proc = self.proc
+            task = self.stdout_task
             if proc is not None and proc.returncode is None:
-                codex.kill_group(proc.pid, signal.SIGTERM)
-                try:
-                    async with asyncio.timeout(10):   # not wait_for: gh-86296
-                        await proc.wait()
-                except TimeoutError:
-                    codex.kill_group(proc.pid)
-            turn_task = self._turn_task
-            if turn_task is not None and not turn_task.done():
+                if not self._turn_active and proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                    try:
+                        async with asyncio.timeout(self.STOP_STDIN_GRACE_S):
+                            await proc.wait()
+                    except TimeoutError:
+                        pass
+                if proc.returncode is None:
+                    codex.kill_group(proc.pid, signal.SIGTERM)
+                    try:
+                        async with asyncio.timeout(10):   # not wait_for: gh-86296
+                            await proc.wait()
+                    except TimeoutError:
+                        if proc.returncode is None:
+                            codex.kill_group(proc.pid)
+                            try:
+                                async with asyncio.timeout(2):
+                                    await proc.wait()
+                            except TimeoutError:
+                                pass
+            if task is not None and not task.done():
                 try:
                     async with asyncio.timeout(5):
-                        await turn_task
+                        await task
                 except (TimeoutError, asyncio.CancelledError):
                     pass
-            await self.close_pending("ended")
-            self.state = "exited"
-            self._clear_background()
-            self.save()
-            exit_event = {"type": "broker.exit", "session_id": self.id,
-                          "exit_code": None, "ts": now_iso()}
-            if self._stop_reason:
-                exit_event["reason"] = self._stop_reason
-            await self.emit(exit_event)
-            for queue in list(self.subscribers):
-                queue.put_nowait(None)
+            code = proc.returncode if proc is not None else self.exit_code
+            await self._finish_exit(code)
         finally:
             self._stopping_event.set()
 
@@ -3265,6 +3591,10 @@ class AntigravitySession(Session):
         for field in ("model", "effort"):
             if field in changes:
                 setattr(self, field, changes[field])
+        want_model, want_effort = agy.resolve_variant(self.model, self.effort)
+        if (self.proc is not None
+                and (want_model, want_effort) != (self._proc_model, self._proc_effort)):
+            self._proc_needs_restart = True
         self.save()
         return []
 
@@ -3441,6 +3771,7 @@ class OpenCodeSession(Session):
         self._clear_background()
         self.last_activity = time.time()
         self._process_cost = None
+        self._process_turns = 0
         self._port = _free_local_port()
         password = secrets.token_urlsafe(24)
         self._auth_header = opencode.basic_auth_header(password)

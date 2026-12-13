@@ -375,7 +375,7 @@ async def main(root: Path) -> None:
           [event["count"] for event in told], [1, 2, 0])
     check("...flat, like every other broker event",
           sorted(k for k in told[0] if k != "seq"),
-          ["count", "session_id", "tasks", "type"])
+          ["count", "session_id", "tasks", "ts", "type"])
     check("...naming the tasks the CLI named",
           [task["description"] for task in told[1]["tasks"]],
           ["Four briefs: broker tail/seen, page x2, deploy",

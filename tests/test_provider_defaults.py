@@ -41,10 +41,24 @@ def cli(provider, marker):
     reply = f"Reply from {provider}"
     # Log actual CLI invocations for turns, even when the login is absent.
     if provider == "antigravity":
+        assert ready and "--model" not in args and "--effort" not in args, args
+        emit({"event": "init", "init": {"conversation_id": "fixture", "model": model}})
+        if "--input-format" in args:
+            step = 0
+            for line in sys.stdin:
+                if not line.strip():
+                    continue
+                json.loads(line)
+                step += 1
+                with Path("turns.txt").open("a") as log:
+                    print(provider, file=log)
+                emit({"event": "step_update", "conversation_id": "fixture", "step_index": step,
+                      "state": "DONE", "step_type": "agent_response", "text_delta": reply})
+                emit({"event": "result", "result": {"status": "SUCCESS", "num_turns": 1,
+                                                    "response": reply, "conversation_id": "fixture"}})
+            return 0
         with Path("turns.txt").open("a") as log:
             print(provider, file=log)
-        assert ready and "--model" not in args and "--effort" not in args, args
-        emit({"event": "init", "init": {"model": model}})
         emit({"event": "step_update", "conversation_id": "fixture", "step_index": 1,
               "state": "DONE", "step_type": "agent_response", "text_delta": reply})
         emit({"event": "result", "result": {"status": "SUCCESS", "num_turns": 1,

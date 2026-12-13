@@ -98,8 +98,7 @@ async def settle(server, tid, rounds=400):
 
 # Real provider subclasses (Claude Code, Codex, Antigravity, OpenCode) that
 # inherit each provider's real stop(), is_live(), busy(), status() and save(),
-# backed by a real sleep child process for the three resident providers and
-# per-turn no-resident process for Antigravity.
+# backed by a real sleep child process for all four resident providers.
 
 NEXT_CONTEXT: dict[str, dict | None] = {}
 
@@ -182,7 +181,7 @@ def _make_stub_provider(base_cls, provider_name: str, *, resident: bool):
 STUB_CLASSES = {
     "claude-code": _make_stub_provider(Session, "claude-code", resident=True),
     "codex": _make_stub_provider(CodexSession, "codex", resident=True),
-    "antigravity": _make_stub_provider(AntigravitySession, "antigravity", resident=False),
+    "antigravity": _make_stub_provider(AntigravitySession, "antigravity", resident=True),
     "opencode": _make_stub_provider(OpenCodeSession, "opencode", resident=True),
 }
 
@@ -272,9 +271,8 @@ async def main():
                     check(f"{provider} rollover: only replacement running in host & remote",
                           (host_running, s1_id in remote.sessions, s2_id in remote.sessions),
                           ([s2_id], False, True))
-                    want_activity = [] if provider == "antigravity" else [s2_id]
                     check(f"{provider} rollover: Activity shows no duplicate session",
-                          [r["id"] for r in thread_rows], want_activity)
+                          [r["id"] for r in thread_rows], [s2_id])
 
                     # Clean up for next provider check.
                     await call(server, "DELETE", f"/v1/threads/{tid}")
@@ -304,11 +302,10 @@ async def main():
                         ]
                         live_rows = [r["id"] for r in server.live_view()["sessions"]
                                      if r.get("thread_id") == tid and r.get("agent") == "ada"]
-                        want_live = [] if provider == "antigravity" else [cur_id]
                         check(f"switch -> {provider}: old {prev.provider} closed cleanly",
                               (prev.state, prev.is_live(), prev._stop_reason,
                                running_for_thread, live_rows),
-                              ("exited", False, "superseded", [cur_id], want_live))
+                              ("exited", False, "superseded", [cur_id], [cur_id]))
                     prev_id = cur_id
 
                 # 3. Safe teardown when old session is still busy ---------------
