@@ -13,23 +13,12 @@
 """
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
-import re
-import subprocess
-import time
-import tomllib
+import argparse, hashlib, json, os, re, subprocess, time, tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-import loam_config as lc
-import loam_engineer as eng
-import loam_lock
-import loam_pr_terms as pr_terms
-import loam_worktree as wt
+import loam_config as lc, loam_engineer as eng, loam_lock, loam_pr_terms as pr_terms, loam_worktree as wt
 
 MAIN = wt.MAIN
 DEFAULT_CONFIG_PATH = Path("/etc/loam/loam.toml")
@@ -523,14 +512,24 @@ def _validate_pr_snapshot(pr: dict[str, Any], *, pr_number: int, repo_slug: str,
     return True, "ok", live_title, ""
 
 
+def _parent_dirs(tree_map: dict[str, Any]) -> set[str]:
+    return {p.rsplit("/", i)[0] for p in tree_map for i in range(1, p.count("/") + 1)}
+
+
 def verify_expected_tree_matches_manifest(
     main_tree: dict[str, dict[str, str]], expected_tree: dict[str, dict[str, str]], manifest: dict[str, Any],
+    *, mb_tree: dict[str, dict[str, str]] | None = None,
 ) -> tuple[bool, str, str]:
     """Refuse pre-merge whenever `main` changed any file or directory underneath the PR (zero 3-way merges)."""
     added_or_mod, deleted, all_paths = manifest["added_or_mod"], manifest["deleted"], manifest["all_paths"]
     msg = "Loam changed the same files since this was written; please update the branch."
     if any(main_tree.get(p) != expected_tree.get(p) and p not in all_paths for p in set(main_tree) | set(expected_tree)) or any(p in expected_tree for p in deleted):
         return False, "needs_update", msg
+    if mb_tree is not None:
+        if any(main_tree.get(p) != mb_tree.get(p) for p in all_paths):
+            return False, "needs_update", msg
+        if (_parent_dirs(mb_tree) - _parent_dirs(main_tree)) & _parent_dirs(added_or_mod):
+            return False, "needs_update", msg
     for p, exp in added_or_mod.items():
         ent = expected_tree.get(p)
         if not ent or ent.get("mode") != exp["head_mode"] or ent.get("sha") != exp["head_blob"]:
@@ -560,21 +559,15 @@ def _complete_after_merge(
         _write_result_file(result_file, out)
         return out
 
-    if not SHA_RE.fullmatch(merge_sha):
-        return _hold_mismatch("post_merge_mismatch", "missing_merge_sha")
+    if not SHA_RE.fullmatch(merge_sha): return _hold_mismatch("post_merge_mismatch", "missing_merge_sha")
     try:
         _fetch_origin_main(canonical)
-        if _inert_rev(canonical, f"refs/remotes/origin/{MAIN}") != merge_sha:
-            return _hold_mismatch("post_merge_mismatch", "merge_not_on_main")
-        if [p.lower() for p in _inert_git(canonical, "show", "--no-patch", "--format=%P", merge_sha).stdout.split() if p] != [expected_main]:
-            return _hold_mismatch("post_merge_mismatch", "parent_mismatch")
-        if (_inert_rev(canonical, f"{merge_sha}^{{tree}}") or "") != expected_tree_sha:
-            return _hold_mismatch("post_merge_mismatch", "tree_mismatch")
+        if _inert_rev(canonical, f"refs/remotes/origin/{MAIN}") != merge_sha: return _hold_mismatch("post_merge_mismatch", "merge_not_on_main")
+        if [p.lower() for p in _inert_git(canonical, "show", "--no-patch", "--format=%P", merge_sha).stdout.split() if p] != [expected_main]: return _hold_mismatch("post_merge_mismatch", "parent_mismatch")
+        if (_inert_rev(canonical, f"{merge_sha}^{{tree}}") or "") != expected_tree_sha: return _hold_mismatch("post_merge_mismatch", "tree_mismatch")
         ff = _inert_git(canonical, "merge", "--ff-only", "--no-overwrite-ignore", f"refs/remotes/origin/{MAIN}", check=False)
-        if ff.returncode != 0 or _inert_rev(canonical, f"refs/heads/{MAIN}") != merge_sha:
-            return _hold_mismatch("ff_failed", "ff_failed")
-    except Exception:  # noqa: BLE001
-        return _hold_mismatch("post_merge_mismatch", "post_merge_exception")
+        if ff.returncode != 0 or _inert_rev(canonical, f"refs/heads/{MAIN}") != merge_sha: return _hold_mismatch("ff_failed", "ff_failed")
+    except Exception: return _hold_mismatch("post_merge_mismatch", "post_merge_exception")  # noqa: BLE001
 
     clear_sync_hold_file(canonical)
     meta_note = ""
@@ -675,19 +668,16 @@ def carry_over_pr(
     try:
         with loam_lock.live(proj.live_lock, f"accept-pr:{pr_number}", wait_seconds=lock_wait_s):
             ok_r, r_code, r_msg, expected_main = _check_canonical_ready(canonical)
-            if not ok_r:
-                return _fail(r_code, r_msg)
+            if not ok_r: return _fail(r_code, r_msg)
 
             pr, expected_tree_sha, preview_tm_sha, live_title = {}, "", "", ""
             for attempt in range(MERGEABLE_POLL_ATTEMPTS):
                 st, pr_data = _gh_dict(gh_api_fn, f"repos/{slug}/pulls/{pr_number}")
-                if pr_data is None:
-                    return _fail("github_read_failed", f"Could not read PR #{pr_number} from GitHub (HTTP {st}).")
+                if pr_data is None: return _fail("github_read_failed", f"Could not read PR #{pr_number} from GitHub (HTTP {st}).")
                 pr = pr_data
                 ok_s, s_code, s_msg, s_state = _validate_pr_snapshot(
                     pr, pr_number=pr_number, repo_slug=slug, expected_head_sha=expected_head_sha, expected_title=expected_title)
-                if not ok_s:
-                    return _fail(s_code, s_msg, state=s_state or "failed")
+                if not ok_s: return _fail(s_code, s_msg, state=s_state or "failed")
                 live_title, tm_sha = s_msg, str(pr.get("merge_commit_sha") or "").strip().lower()
                 if pr.get("mergeable") is True and SHA_RE.fullmatch(tm_sha):
                     _, tm = _gh_dict(gh_api_fn, f"repos/{slug}/git/commits/{tm_sha}")
@@ -696,10 +686,8 @@ def carry_over_pr(
                         tm_tree = str(((tm.get("tree") or {}).get("sha")) or "").strip().lower()
                         if tm_parents == [expected_main, expected_head_sha] and SHA_RE.fullmatch(tm_tree):
                             expected_tree_sha, preview_tm_sha = tm_tree, tm_sha; break
-                if attempt < MERGEABLE_POLL_ATTEMPTS - 1:
-                    time.sleep(MERGEABLE_POLL_SLEEP_S)
-            if not expected_tree_sha:
-                return _fail("merge_preview_stale", f"GitHub merge preview for PR #{pr_number} is still updating — try again in a moment.")
+                if attempt < MERGEABLE_POLL_ATTEMPTS - 1: time.sleep(MERGEABLE_POLL_SLEEP_S)
+            if not expected_tree_sha: return _fail("merge_preview_stale", f"GitHub merge preview for PR #{pr_number} is still updating — try again in a moment.")
 
             user = pr.get("user") or {}
             opener_login = _safe_login(user.get("login"))
@@ -707,11 +695,9 @@ def carry_over_pr(
                 return _fail("bot_opener", f"PR #{pr_number} opener is not a human GitHub account.")
 
             st_cmp, cmp_data = _gh_dict(gh_api_fn, f"repos/{slug}/compare/{expected_main}...{expected_head_sha}")
-            if cmp_data is None:
-                return _fail("github_read_failed", f"Could not compare `{expected_main[:10]}...{expected_head_sha[:10]}` (HTTP {st_cmp}).")
+            if cmp_data is None: return _fail("github_read_failed", f"Could not compare `{expected_main[:10]}...{expected_head_sha[:10]}` (HTTP {st_cmp}).")
             merge_base_sha = str(((cmp_data.get("merge_base_commit") or {}).get("sha")) or "").strip().lower()
-            if not SHA_RE.fullmatch(merge_base_sha):
-                return _fail("github_read_failed", "GitHub compare did not return a valid merge_base_commit SHA.")
+            if not SHA_RE.fullmatch(merge_base_sha): return _fail("github_read_failed", "GitHub compare did not return a valid merge_base_commit SHA.")
             files = [f for f in (cmp_data.get("files") or []) if isinstance(f, dict)]
             reported_count = int(pr.get("changed_files") or len(files))
             if reported_count >= MAX_PR_FILES or len(files) >= MAX_PR_FILES or (pr.get("changed_files") is not None and len(files) != reported_count):
@@ -736,7 +722,7 @@ def carry_over_pr(
             if not ok_f: return _fail(f_code, f_msg)
             if expected_diff_sha256 and manifest["diff_sha256"] != expected_diff_sha256:
                 return _fail("diff_mismatch", "Live PR diff digest does not match the diff served to the reader.")
-            ok_tree, tree_code, tree_msg = verify_expected_tree_matches_manifest(main_tree, expected_tree, manifest)
+            ok_tree, tree_code, tree_msg = verify_expected_tree_matches_manifest(main_tree, expected_tree, manifest, mb_tree=mb_tree)
             if not ok_tree: return _fail(tree_code, tree_msg, state="needs_update")
             try:
                 if check_local_ignored_paths(canonical, manifest["created_paths"]):

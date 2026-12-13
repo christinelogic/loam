@@ -325,6 +325,14 @@ try:
           and "tree_mismatch" in r_ready.get("detail", "")
           and "INJECT_PATH_OR_TITLE_SECRET" not in r_ready.get("detail", "")
           and not (p_n1.root / "loam-sync-hold.json").exists(), r_ready)
+    # Also test wt.sync_with_origin directly when raw hold file on disk carries an untrusted "message" field!
+    wt.sync_hold_path(c_n1).write_text(json.dumps({
+        "state": "post_merge_mismatch", "code": "tree_mismatch", "pr_number": 7,
+        "message": "RAW_ON_DISK_CONTRIBUTOR_SECRET",
+    }), encoding="utf-8")
+    raw_refusal = wt.sync_with_origin(c_n1) or ""
+    check("N6 direct: wt.sync_with_origin ignores raw on-disk hold 'message' field",
+          "tree_mismatch" in raw_refusal and "RAW_ON_DISK_CONTRIBUTOR_SECRET" not in raw_refusal, raw_refusal)
 
     # Real CLI subprocess with scratch LOAM_CONFIG pointing paths.root = c_n1!
     scratch_loam_toml = TMP / "scratch-loam.toml"
@@ -489,7 +497,7 @@ try:
     check("Move 1: rename over file main edited refused pre-merge as needs_update",
           not r_ren["ok"] and r_ren["state"] == "needs_update", r_ren)
 
-    # 4d. File added under directory main renamed -> T places file at dirB/new.txt not in manifest -> refused pre-merge!
+    # 4d. File added under directory main renamed -> refused whether GitHub moves it to dirB/ OR resurrects dirA/!
     t_dir_sha, t_dir_map = _compute_expected_tree_sha(o_m1, files={"dirB/new.txt": (b"hi\n", "100644")})
     fx_dir = _sample_pr(
         c_m1, o_m1, head_sha="6" * 40, merge_base_sha=orig_main,
@@ -500,6 +508,19 @@ try:
                              project=p_m1, repo_slug="sam-owner/demo", deny_override=[], gh_api_fn=ga_dir, gh_paginated_fn=gp_dir)
     check("Move 1: file moved by directory rename refused pre-merge as needs_update",
           not r_dir["ok"] and r_dir["state"] == "needs_update", r_dir)
+
+    # 4d2. Empirical GitHub behavior: GitHub does NOT move olddir/new.txt -> newdir/; vanished-dir guard STILL refuses pre-merge!
+    mb_vd = {"olddir/a.txt": {"mode": "100644", "type": "blob", "sha": "1" * 40}}
+    main_vd = {"newdir/a.txt": {"mode": "100644", "type": "blob", "sha": "1" * 40}}
+    exp_vd = {**main_vd, "olddir/new.txt": {"mode": "100644", "type": "blob", "sha": "2" * 40}}
+    ok_vd, code_vd, _ = pa.verify_expected_tree_matches_manifest(
+        main_vd, exp_vd,
+        {"added_or_mod": {"olddir/new.txt": {"head_mode": "100644", "head_blob": "2" * 40}},
+         "deleted": set(), "all_paths": {"olddir/new.txt"}},
+        mb_tree=mb_vd,
+    )
+    check("Move 1: file resurrecting vanished/renamed directory (olddir/ -> newdir/) refused pre-merge as needs_update",
+          not ok_vd and code_vd == "needs_update", (ok_vd, code_vd))
 
     # 4e. Stale test merge commit parents -> refused pre-merge as merge_preview_stale!
     old_poll = pa.MERGEABLE_POLL_ATTEMPTS
