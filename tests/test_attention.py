@@ -201,6 +201,40 @@ try:
                             "--by", "sandbox"], capture_output=True, text=True, env=env).stdout.strip()
             for _ in range(2)]
     check("loam tell: told, then repeat", outs == ["told", "repeat"], outs)
+    # Drain ada before testing targeted `to=` delivery
+    wake.results_main(TMP / "ai-labs" / "ada")
+
+    # -- 5b: explicit `to=` recipient (independent of system persona) ----------
+    CALLS.unlink(missing_ok=True)
+    host({"persona": "ada"})
+    targeted = la.tell("direct fact for bo", by="plugin-demo", key="dir:bo:1", to="bo", kick=False)
+    check("tell(to='bo') writes targeted record",
+          targeted == "told" and len(la.pending("bo")) == 1 and la.pending("ada") == [],
+          (targeted, la.pending("bo"), la.pending("ada")))
+    check("recipients() routes targeted fact to bo, not system persona ada",
+          la.recipients(la.pending()) == {"bo"}, la.recipients(la.pending()))
+    rc = wake.results_main(TMP / "ai-labs" / "ada")
+    check("system persona ada drain does NOT consume bo's targeted fact",
+          rc == 0 and calls() == [] and len(la.pending("bo")) == 1, (calls(), la.pending("bo")))
+    rc = wake.results_main(TMP / "ai-labs" / "bo")
+    got_bo = calls()
+    check("bo's drain hears its targeted fact and clears it",
+          rc == 0 and len(got_bo) == 1 and "direct fact for bo" in got_bo[0][got_bo[0].index("-p") + 1]
+          and la.pending("bo") == [], (got_bo, la.pending("bo")))
+    cli_to = subprocess.run(
+        [str(AGENTS / "bin" / "loam"), "tell", "cli targeted fact", "--by", "plugin-demo",
+         "--key", "dir:cy:1", "--to", "cy"],
+        capture_output=True, text=True, env=env,
+    )
+    check("loam tell --to cy queues for cy specifically",
+          cli_to.returncode == 0 and cli_to.stdout.strip() == "told" and len(la.pending("cy")) == 1,
+          (cli_to.returncode, cli_to.stdout, la.pending("cy")))
+    la.done(la.pending("cy"))
+    la.tell("fallback when target asleep", by="plugin-demo", key="dir:zed:1", to="zed", kick=False)
+    check("targeted fact for unknown/asleep agent falls back to system persona ada",
+          len(la.pending("ada")) == 1 and la.recipients(la.pending()) == {"ada"},
+          (la.pending("ada"), la.recipients(la.pending())))
+    la.done(la.pending())
 
     # -- 6: tests never touch the host's live attention store -----------------
     import loam_offline  # noqa: PLC0415

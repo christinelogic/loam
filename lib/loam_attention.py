@@ -86,6 +86,41 @@ def persona() -> str | None:
     return default_persona(people)
 
 
+def _normalize_target(to: str | None) -> str | None:
+    if not isinstance(to, str) or not to.strip():
+        return None
+    import loam_agents  # noqa: PLC0415
+    raw = to.strip().lower()
+    resolved = loam_agents.resolve_id(raw)
+    return (resolved or raw).strip().lower()
+
+
+def recipient_of(record: dict, people: list[str] | None = None) -> str | None:
+    """Which awake persona hears ``record``: its explicit ``to`` target while
+    that agent is awake, else the current system persona."""
+    people = awake() if people is None else people
+    target = _normalize_target(record.get("to"))
+    if target and target in people:
+        return target
+    mine = chosen()
+    if mine and mine in people:
+        return mine
+    return default_persona(people)
+
+
+def recipients(records: list[dict]) -> set[str]:
+    """Every awake persona that has at least one record in ``records``."""
+    if not records:
+        return set()
+    people = awake()
+    out: set[str] = set()
+    for record in records:
+        who = recipient_of(record, people)
+        if who:
+            out.add(who)
+    return out
+
+
 def state() -> dict:
     """What Settings shows: ``{"persona", "chosen", "default"}``."""
     people = awake()
@@ -187,23 +222,26 @@ def withdraw(keys: set[str]) -> None:
 
 def tell(fact: str, *, by: str = "loam", key: str | None = None,
          evidence: str | None = None, detail: str | None = None,
-         kick: bool = True) -> str:
-    """Hand the system persona a fact. Returns ``told`` (a record was
-    written and the drain started), ``repeat`` (the same key was told and
-    has not been quiet for ``QUIET_DAYS``), or ``failed: ...``. Never
-    raises.
+         kick: bool = True, to: str | None = None) -> str:
+    """Hand the system persona (or a named awake agent when ``to`` is given)
+    a fact. Returns ``told`` (a record was written and the drain started),
+    ``repeat`` (the same key was told and has not been quiet for
+    ``QUIET_DAYS``), or ``failed: ...``. Never raises.
 
     ``fact`` is what happened, in plain words. ``by`` is who says so (a
     program's or a plugin's name). ``evidence`` is where to look: a path, a
     log, a command. ``detail`` is longer text the fact comes with, kept
-    as written (an update's notice, which says what its release asks)."""
+    as written (an update's notice, which says what its release asks).
+    ``to`` optionally directs the fact to a specific awake agent instead of
+    only whichever agent is the current system persona."""
     try:
         _guard_state("attention write")
         fact = " ".join(str(fact).split())[:FACT_CHARS]
         if not fact:
             return "failed: no fact"
+        target = _normalize_target(to)
         ident = (key or key_of(fact))[:KEY_CHARS]
-        ident = f"{by}:{ident}"
+        ident = f"{by}:{target}:{ident}" if target else f"{by}:{ident}"
         now = time.time()
         quiet = QUIET_DAYS * 86400
         with _queue_lock():
@@ -224,17 +262,20 @@ def tell(fact: str, *, by: str = "loam", key: str | None = None,
             at = now_iso()
             rid = f"{at.replace(':', '').replace('-', '')}-" + \
                 hashlib.sha1(f"{ident}{now}".encode()).hexdigest()[:8]
-            _write(STATE / f"{rid}.json", {"id": rid, "at": at, "by": by,
-                                           "key": ident, "fact": fact,
-                                           "evidence": evidence or None,
-                                           "detail": (str(detail).strip()[:DETAIL_CHARS]
-                                                      if detail else None)})
+            payload = {"id": rid, "at": at, "by": by,
+                       "key": ident, "fact": fact,
+                       "evidence": evidence or None,
+                       "detail": (str(detail).strip()[:DETAIL_CHARS]
+                                  if detail else None)}
+            if target:
+                payload["to"] = target
+            _write(STATE / f"{rid}.json", payload)
     except Exception as exc:  # noqa: BLE001 -- telling never fails its caller
         return f"failed: {exc}"
     if kick:
         try:
             import loam_results  # noqa: PLC0415
-            who = persona()
+            who = recipient_of({"to": target}) if target else persona()
             if who:
                 loam_results.kick(who)
         except Exception:  # noqa: BLE001 -- the sweep starts it within 5 min
@@ -242,8 +283,9 @@ def tell(fact: str, *, by: str = "loam", key: str | None = None,
     return "told"
 
 
-def pending() -> list[dict]:
-    """Facts not yet heard, oldest first. A record being heard carries
+def pending(agent: str | None = None) -> list[dict]:
+    """Facts not yet heard, oldest first. When ``agent`` is given, return
+    only the facts routed to that agent. A record being heard carries
     ``given``; one found ``given`` later belonged to a run that died after
     its input went in, and is not given again (``stale_given``)."""
     _guard_state("attention read")
@@ -266,7 +308,14 @@ def pending() -> list[dict]:
         if isinstance(record, dict) and record.get("id") and record.get("fact"):
             if str(record.get("at") or "")[:19] >= since:
                 out.append(record)
-    return sorted(out, key=lambda r: (str(r.get("at")), str(r.get("id"))))
+    ordered = sorted(out, key=lambda r: (str(r.get("at")), str(r.get("id"))))
+    if agent is None:
+        return ordered
+    target = _normalize_target(agent)
+    if not target:
+        return []
+    people = awake()
+    return [r for r in ordered if recipient_of(r, people) == target]
 
 
 def mark_given(records: list[dict]) -> list[dict]:

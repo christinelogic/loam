@@ -36,8 +36,9 @@ def main(argv: list[str]) -> int:
                    help="what makes two tellings the same fact (default: the "
                         "fact's first sentence with its numbers out)")
     p.add_argument("--evidence", default=None, help="where to look: a path, a log, a command")
+    p.add_argument("--to", default=None, help="specific awake agent id to tell instead of the system persona")
     args = p.parse_args(argv)
-    said = loam_attention.tell(args.fact, by=args.by, key=args.key, evidence=args.evidence)
+    said = loam_attention.tell(args.fact, by=args.by, key=args.key, evidence=args.evidence, to=args.to)
     print(said)
     return 1 if said.startswith("failed") else 0
 

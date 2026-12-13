@@ -4211,41 +4211,37 @@ listener for immediate notification in an open page.
   merge commit). Both paths work even when `maintainer_can_modify` is false
   (typical for Device Flow fork PRs) and keep the contributor as commit author
   with exact `Signed-off-by:` and `Contributor-agreement: CLA-1.0` trailers.
-- **Clean rebase-only carry-over & airtight allowlist test seal (`lib/loam_pr_accept.py`, `lib/loam_pr_terms.py`):**
-  - Conflict handoffs, grant files, wall modifications, and push-gate carve-outs
-    were removed completely. `bin/engineer-job` and `lib/loam_worktree.py` walls,
-    `push_gate`, `settle_commits`, `reauthor_landed`, and `push_origin` remain
-    untouched (`lib/loam_worktree.py` checks only `.git/loam-sync-hold.json` in
-    `sync_with_origin` when that file exists). Because GitHub performs the
-    rebase-merge onto `origin/main` and this box only fast-forwards local `main`,
-    no foreign-authored commit is ever pushed from this box and later ordinary
-    landings never rewrite contributor commits already on `origin/main`.
-  - Root-owned switch `[feedback] accept_enabled = true` in `/etc/loam/loam.toml`
-    gates acceptance (default off, zero env override — never reads `LOAM_CONFIG`),
-    re-checked at start, after tests, and under `live_lock` immediately before
-    calling GitHub's merge API. Pull-request projects (`--project`) and non-`main`
-    bases are refused. Conflicting PRs and PRs with merge commits return
-    `state="needs_update"` before any PR code runs.
-  - `export_exact_tree` exports tracked blobs via `git ls-tree -r -z` + `git
-    cat-file --batch` (never `git archive`, immune to `.gitattributes`
-    `export-ignore`/`export-subst`), refuses submodules (`160000`) and escaping
-    symlinks, and proves exact match via pure-Python `compute_dir_git_tree_sha`.
-  - `run_untrusted_tests` runs inside `unshare -Urmnpif --mount-proc` + `setpriv
-    --no-new-privs` + `prlimit` + cgroup v2 `MemoryMax`/`TasksMax` (when
-    available), replaces `$HOME`/`/tmp`/`/var/tmp`/`/dev/shm` with private
-    bounded `tmpfs`, masks `/run`, `/etc/loam`, `/dev/mqueue`, and
-    `/etc/resolv.conf` empty `ro` (blocking host Unix sockets & DNS), binds only
-    read-only `MCP_VENV` and `uv`, and enforces bounded wall-clock time and
-    streaming output limits.
-  - `lib/loam_pr_terms._git_log_commits` enumerates SHAs via `git rev-list` and
-    parses each commit with NUL (`%x00`) delimiters so `\x1e`/`\x1f` bytes in
-    commit messages cannot inject entries.
-  - Post-merge verification checks `origin/main^{tree} == expected_tree` and
-    every commit in `main_tested..origin/main` (regardless of identity) by BOTH
-    `patch_id` AND `diff_sha256` (`--no-commit-id`) AND `body_sha256` + author
-    before fast-forwarding local `main`; any mismatch writes
-    `.git/loam-sync-hold.json` so subsequent ordinary landings refuse loudly
-    until cleared by hand.
+- **Zero on-box PR execution — GitHub Actions checks, single squash commit, and write-ahead hold (`lib/loam_pr_accept.py`, `lib/loam_pr_terms.py`, `lib/loam_attention.py`):**
+  - On-box test seals (`unshare`/mask lists) are inherently fragile on hosts with
+    multiple bind mounts of the data volume (e.g. `/mnt/loam-data`,
+    `/var/lib/loam/local`), and a PR supplies its own tests anyway. Deleted the
+    seal, exact-tree export, cgroup scope/limits, local rebase, and PR branch
+    checkout completely.
+  - Zero contributed code runs on this box before merge. Tests run on GitHub's
+    runners (`.github/workflows/checks.yml`: `Commit sign-off & CLA`, `App tests
+    (npm test)`, `Runtime tests (tests/run-all)`), and `carry_over_pr` requires
+    them green on the exact pinned `head_sha`.
+  - Simple refusals: PRs touching `.github/`, `.gitattributes`, symlinks
+    (`120000`), submodules (`160000`), binary/truncated diffs, non-`main` bases,
+    or pull-request projects are refused outright. Conflicts return
+    `state="needs_update"` from GitHub's `mergeable` state or a confirmed 405.
+  - Merges use `merge_method: "squash"` pinned to `head_sha`, composing a single
+    commit carrying verbatim verified `Signed-off-by:` and
+    `Contributor-agreement:` trailers under the PR opener's name.
+  - Write-ahead hold: `.git/loam-sync-hold.json` is written and fsynced BEFORE
+    `PUT /merge` and unlinked ONLY after inert ODB verification (1 commit,
+    parent == `expected_main`, opener author, verbatim trailers, exact
+    paths/modes/content, NUL-safe `loam.pushDeny`) and `--ff-only` fast-forward
+    both succeed. Any timeout, crash, or mismatch leaves the hold standing by
+    construction and alerts via `loam_attention.tell(..., to=...)`; operators
+    use `bin/loam-accept-pr --inspect-hold` and `--clear-hold --confirm-origin-main`.
+  - `loam_attention.tell` now supports optional `to=<agent>` so notices can be
+    routed directly to a specific awake agent regardless of which agent is
+    configured as the system persona (falling back to the system persona only if
+    that target is asleep).
+  - Ordinary installs remain untouched: `bin/engineer-job` matches `5cf27519`
+    byte-for-byte, and `lib/loam_worktree.py` adds only the `.git/loam-sync-hold.json`
+    check at the top of `sync_with_origin`.
 
 
 

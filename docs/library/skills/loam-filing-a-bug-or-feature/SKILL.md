@@ -215,10 +215,12 @@ Loam?”*
 ### As a real pull request (owner's GitHub connected)
 
 The engineer prepares only that one change on a clean branch based on the
-running release (or `origin/main` when tracking `main` — maintainers rebase
-accepted pull requests cleanly onto `main` on merge; if a pull request
-conflicts with newer changes on `main`, maintainers send it back to its author
-to update before it can be accepted):
+running release (or `origin/main` when tracking `main` — GitHub Actions runs
+the public sign-off, app, and runtime checks on the pull request, and
+maintainers squash-merge accepted pull requests onto `main` under the
+contributor's name with their verified sign-off and agreement lines carried; if
+a pull request conflicts with newer changes on `main`, maintainers send it back
+to its author to update before it can be accepted):
 
 ```
 loam report pr \
@@ -321,7 +323,7 @@ loam report pr \
     grant (offering the same one-time code inline if missing/expired/revoked,
     and always keeping a one-tap **Copy reply** fallback if posting returns
     HTTP 403 or is skipped).
-  - **Merged:** the owner is told. When the release carrying that rebased
+  - **Merged:** the owner is told. When the release carrying that merged
     change arrives, `loam update` takes it without conflicting on the same
     content and dissolves the install's local copy.
   - **Closed / declined:** the owner is told, and the local change stays theirs

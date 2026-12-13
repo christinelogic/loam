@@ -1,35 +1,26 @@
-"""Clean rebase-only carry-over of accepted outside pull requests.
+#!/usr/bin/env python3
+"""Carry an accepted outside pull request into Loam without executing PR code on the host.
 
-Maintainer-side engine invoked by `bin/loam-accept-pr` (or a maintainer's
-personal app). Completely inert on non-maintainer installs, and gated behind
-`feedback.accept_enabled = true` in `/etc/loam/loam.toml` (default off, with
-zero environment-variable override).
-
-Design invariants:
-  - Clean rebases onto `main` only. Pull requests that conflict with `main` or
-    contain merge commits are refused with `state="needs_update"` before any
-    contributed code ever runs; no engineer job or LLM session is launched.
-  - No grant files on disk, no push-gate carve-outs, and no changes to
-    ordinary engineer walls or landings. This box never pushes a
-    foreign-authored commit: GitHub performs the rebase-merge onto `main`
-    pinned to `head_sha`, and this box fast-forwards local `main` only after
-    verifying the exact merged tree and every commit by both `patch_id` and
-    `diff_sha256` plus message and author.
-  - Contributed code runs only inside an allowlist Linux namespace seal
-    (`unshare -Urmnpif --mount-proc`, `setpriv --no-new-privs`, `prlimit`,
-    cgroup v2 `MemoryMax`/`TasksMax` when available, private tmpfs `/tmp`,
-    `/var/tmp`, `/dev/shm`, `$HOME`, masked `/run`, `/etc/loam`, `/dev/mqueue`,
-    `/etc/resolv.conf`, bounded wall-clock time and bounded output) on an
-    exact tree exported directly from `git ls-tree` + `git cat-file` (never
-    `git archive`, so `.gitattributes` `export-ignore`/`export-subst` cannot
-    hide or rewrite files) whose pure-Python git tree hash matches `HEAD^{tree}`.
-  - Both base (`main`) and head (`expected_head_sha`) are pinned before
-    testing and re-verified live under the merge lock immediately before the
-    GitHub merge call, along with `accept_enabled()` and `local main ==
-    origin/main`.
-  - If GitHub merges but the post-merge tree, commit list, or fast-forward
-    check fails, local `main` is left untouched and `.git/loam-sync-hold.json`
-    is written so ordinary landings refuse loudly until a person resolves it.
+Invariants:
+- Zero contributed code executes on this box before merge (no test seal, no local
+  rebase, no checkout of the PR branch, no working-tree touch before post-merge
+  verification passes).
+- Tests run on GitHub's runners (`.github/workflows/checks.yml`). Accept requires
+  all checks green on the exact pinned head SHA.
+- Simple refusals: any PR touching `.github/`, `.gitattributes`, a symlink
+  (`120000`), a submodule (`160000`), targeting a branch other than `main`,
+  missing green checks or DCO+CLA, or binary/oversized is refused outright.
+- One squash commit on GitHub pinned to `expected_head_sha`, carrying verbatim
+  verified `Signed-off-by:` and `Contributor-agreement:` trailers under the PR
+  opener's name.
+- Write-ahead hold: `.git/loam-sync-hold.json` is written and fsynced BEFORE
+  calling GitHub merge and cleared ONLY after post-merge verification and the
+  local `--ff-only` fast-forward both succeed. Any timeout, dropped connection,
+  crash, or mismatch keeps the hold standing and alerts via `loam_attention.tell`.
+- Remaining local git calls are inert object-database plumbing (plus the final
+  `--ff-only` fast-forward after full verification) with hooks, fsmonitor,
+  sshCommand, external diff, textconv, attributes, filters, and global/system
+  config explicitly disabled.
 """
 
 from __future__ import annotations
@@ -39,1616 +30,1117 @@ import hashlib
 import json
 import os
 import re
-import select
-import shlex
-import shutil
-import signal
-import stat
 import subprocess
-import sys
-import tempfile
 import time
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-import loam_config as lc
 import loam_engineer as eng
 import loam_lock
 import loam_pr_terms as pr_terms
 import loam_worktree as wt
 
-DEFAULT_REPO = "loamhq/loam"
-REQUIRED_BASE_REF = "main"
-REQUIRED_CHECK_NAME = "Commit sign-off & CLA"
-SYSTEM_CONFIG_PATH = Path("/etc/loam/loam.toml")
+MAIN = wt.MAIN
+DEFAULT_CONFIG_PATH = Path("/etc/loam/loam.toml")
+DEFAULT_REQUIRED_CHECKS: tuple[str, ...] = (
+    "Commit sign-off & CLA",
+    "App tests (npm test)",
+    "Runtime tests (tests/run-all)",
+)
+ALLOWED_FILE_MODES = frozenset({"100644", "100755"})
+EMPTY_BLOB_SHA = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-ALLOWED_TREE_MODES = frozenset({"100644", "100755", "120000"})
+MAX_PR_FILES = 300
+MAX_PR_PATCH_BYTES = 400 * 1024
+GITHUB_TIMEOUT_S = 60
+INERT_GIT_TIMEOUT_S = 60
+MERGEABLE_POLL_ATTEMPTS = 4
+MERGEABLE_POLL_SLEEP_S = 1.0
 
-DEFAULT_TEST_TIMEOUT_SECONDS = wt.TEST_TIMEOUT
-DEFAULT_MEMORY_MAX_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB cgroup MemoryMax
-DEFAULT_RLIMIT_AS_BYTES = 6 * 1024 * 1024 * 1024   # 6 GiB per-process RLIMIT_AS
-DEFAULT_TASKS_MAX = 512
-DEFAULT_FSIZE_BYTES = 64 * 1024 * 1024             # 64 MiB per file inside seal
-DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024              # 256 KiB retained tail
-DEFAULT_MAX_TOTAL_OUTPUT_BYTES = 32 * 1024 * 1024  # 32 MiB hard kill cap
-_TERM_GRACE_SECONDS = 10
-
-_SAFE_GIT_FLAGS = (
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "core.fsmonitor=false",
-    "-c", "core.autocrlf=false",
-    "-c", "core.symlinks=false",
-    "-c", "protocol.file.allow=always",
+_HIDDEN_UNICODE_RE = re.compile(
+    r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]"
+)
+_STRIP_GIT_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_CONFIG", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF",
+    "GIT_ATTR_SOURCE", "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH",
+)
+_INERT_GIT_CONFIG_ARGS = (
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+    "-c", "core.sshCommand=/bin/false", "-c", "core.autocrlf=false",
+    "-c", "core.attributesFile=/dev/null", "-c", "core.quotePath=false",
+    "-c", "diff.external=", "-c", "diff.mnemonicPrefix=false",
+    "-c", "protocol.ext.allow=never",
+    "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.process=",
 )
 
 
-class CarryOverError(RuntimeError):
-    """Structured failure with a machine-readable error code."""
-
-    def __init__(self, code: str, message: str, *, state: str = "failed", **extra: Any):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.state = state
-        self.extra = extra
-
-
-def _now_iso() -> str:
+def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _q(value: str) -> str:
-    return shlex.quote(value)
-
-
-def _safe_git(
-    repo: Path,
-    *args: str,
-    check: bool = True,
-    timeout: int = 120,
-    env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess:
-    """Run git with hooks, fsmonitor, and autocrlf forcibly disabled."""
-    merged_env = {**os.environ, **(env or {}), "GIT_TERMINAL_PROMPT": "0"}
-    return subprocess.run(
-        ["git", *_SAFE_GIT_FLAGS, "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=check,
-        timeout=timeout,
-        env=merged_env,
-    )
-
-
-def _tree_sha(repo: Path, ref: str) -> str:
-    """Resolve the 40-hex git tree SHA for ``ref`` (unlike ``wt.rev`` which appends ``^{commit}``)."""
-    out = _safe_git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}", check=False)
-    return out.stdout.strip().lower()
-
-
-# ---------------------------------------------------------------------------
-# Off switch (root-owned `/etc/loam/loam.toml`, zero env override)
-# ---------------------------------------------------------------------------
-
 def accept_enabled(*, config_path: Path | None = None) -> bool:
-    """Return True iff `[feedback] accept_enabled = true` in the config file.
-
-    Always reads fresh from disk. In production ``config_path`` is omitted and
-    `/etc/loam/loam.toml` is read directly — never `LOAM_CONFIG` or any other
-    environment variable. Fails closed (False) on missing, unreadable, or
-    non-boolean values.
-    """
-    path = config_path if config_path is not None else SYSTEM_CONFIG_PATH
+    """True iff `[feedback] accept_enabled = true` in `/etc/loam/loam.toml`.
+    Ignores `LOAM_CONFIG` and all env vars (`config_path` is for tests only)."""
+    cfg_path = config_path if config_path is not None else DEFAULT_CONFIG_PATH
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
         return False
     fb = data.get("feedback")
     return isinstance(fb, dict) and fb.get("accept_enabled") is True
 
 
+def is_github_path(path: str) -> bool:
+    norm = str(path or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    low = norm.lstrip("/").lower()
+    return low == ".github" or low.startswith(".github/") or "/.github/" in low or low.endswith("/.github")
+
+
+def is_gitattributes_path(path: str) -> bool:
+    norm = str(path or "").replace("\\", "/").rstrip("/")
+    return bool(norm) and norm.rsplit("/", 1)[-1].lower() == ".gitattributes"
+
+
+def detect_hidden_unicode(text: str) -> list[str]:
+    if not text:
+        return []
+    return sorted({f"U+{ord(ch):04X}" for ch in _HIDDEN_UNICODE_RE.findall(text)})
+
+
+def _extract_patch_ops(patch: str) -> list[str]:
+    ops: list[str] = []
+    in_hunk = False
+    for line in str(patch or "").splitlines():
+        if line.startswith("@@ "):
+            in_hunk = True
+        elif line.startswith(("diff --git ", "--- ", "+++ ")):
+            in_hunk = False
+        elif in_hunk and line.startswith(("+", "-", "\\")):
+            ops.append(line)
+    return ops
+
+
+def check_pr_files_and_modes(
+    files: list[dict[str, Any]],
+    head_tree: dict[str, dict[str, str]],
+    base_tree: dict[str, dict[str, str]],
+    *,
+    max_files: int = MAX_PR_FILES,
+    max_patch_bytes: int = MAX_PR_PATCH_BYTES,
+) -> tuple[bool, str, str, dict[str, Any]]:
+    """Validate touched files/modes and return canonical expected diff manifest."""
+    if not files:
+        return False, "empty_pr", "Pull request changes no files.", {}
+    if len(files) > max_files:
+        return False, "too_large", f"Pull request touches {len(files)} files (limit {max_files}).", {}
+
+    total_patch_bytes = 0
+    manifest_files: list[dict[str, Any]] = []
+    added_or_mod: dict[str, dict[str, Any]] = {}
+    deleted: set[str] = set()
+
+    for f in files:
+        fn = str(f.get("filename") or "")
+        prev = str(f.get("previous_filename") or "")
+        status = str(f.get("status") or "modified").lower()
+        patch = f.get("patch")
+        changes = int(f.get("changes") or (int(f.get("additions") or 0) + int(f.get("deletions") or 0)))
+
+        if not fn:
+            return False, "invalid_file_list", "Pull request file entry missing filename.", {}
+        for p in (fn, prev):
+            if not p:
+                continue
+            if any(ch in p for ch in ("\x00", "\r", "\n", "\t")):
+                return False, "unsupported_filename", "Filename contains control characters.", {}
+            if is_github_path(p):
+                return False, "touches_github", f"Changes `{p}` under `.github/` — cannot be accepted here.", {}
+            if is_gitattributes_path(p):
+                return False, "touches_gitattributes", f"Changes `{p}` (`.gitattributes`) — cannot be accepted here.", {}
+            for tmap in (head_tree, base_tree):
+                mode = str((tmap.get(p) or {}).get("mode") or "")
+                if mode == "120000":
+                    return False, "touches_symlink", f"Adds or changes symlink `{p}` — cannot be accepted here.", {}
+                if mode == "160000":
+                    return False, "touches_submodule", f"Adds or changes submodule `{p}` — cannot be accepted here.", {}
+
+        head_ent = head_tree.get(fn)
+        base_ent = base_tree.get(prev or fn)
+        head_mode, head_blob = str((head_ent or {}).get("mode") or ""), str((head_ent or {}).get("sha") or "")
+        base_mode, base_blob = str((base_ent or {}).get("mode") or ""), str((base_ent or {}).get("sha") or "")
+
+        if status != "removed":
+            if not head_ent:
+                return False, "tree_mismatch_preflight", f"File `{fn}` missing from head tree.", {}
+            if head_mode not in ALLOWED_FILE_MODES:
+                return False, "unsupported_file_mode", f"File `{fn}` has unsupported git mode `{head_mode}`.", {}
+
+        if patch is None:
+            ok_no_patch = (
+                (status == "added" and changes == 0 and head_blob == EMPTY_BLOB_SHA)
+                or (status == "removed" and changes == 0 and base_blob == EMPTY_BLOB_SHA)
+                or (status in ("renamed", "modified") and changes == 0 and bool(head_blob) and head_blob == base_blob)
+            )
+            if not ok_no_patch:
+                return False, "binary_or_incomplete", f"File `{fn}` is binary or truncated — cannot be accepted here.", {}
+            patch_str = ""
+        else:
+            patch_str = str(patch)
+            total_patch_bytes += len(patch_str.encode("utf-8", errors="replace"))
+            if total_patch_bytes > max_patch_bytes:
+                return False, "too_large", f"Diff exceeds {max_patch_bytes // 1024} KB — too large to accept here.", {}
+
+        manifest_files.append({
+            "filename": fn, "previous_filename": prev, "status": status,
+            "head_mode": head_mode, "head_blob": head_blob,
+            "base_mode": base_mode, "base_blob": base_blob,
+            "patch_sha256": hashlib.sha256(patch_str.encode("utf-8")).hexdigest(),
+        })
+        if status == "removed":
+            deleted.add(fn)
+        else:
+            if status == "renamed" and prev and prev != fn:
+                deleted.add(prev)
+            added_or_mod[fn] = {
+                "status": status, "previous_filename": prev,
+                "head_mode": head_mode, "head_blob": head_blob,
+                "base_mode": base_mode, "base_blob": base_blob,
+                "patch_ops": _extract_patch_ops(patch_str),
+            }
+
+    deleted -= set(added_or_mod.keys())
+    manifest_files.sort(key=lambda r: (r["filename"], r["previous_filename"]))
+    diff_sha256 = hashlib.sha256(
+        json.dumps(manifest_files, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return True, "ok", "", {
+        "diff_sha256": diff_sha256,
+        "files": manifest_files,
+        "added_or_mod": added_or_mod,
+        "deleted": deleted,
+        "all_paths": set(added_or_mod.keys()) | deleted,
+        "total_patch_bytes": total_patch_bytes,
+    }
+
+
 # ---------------------------------------------------------------------------
-# GitHub CLI helpers (maintainer's personal `gh` login)
+# Inert local git plumbing (zero working-tree touch before full verification)
+# ---------------------------------------------------------------------------
+
+def _inert_git_env(*, allow_protocol: str = "") -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _STRIP_GIT_ENV}
+    env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/bin/true",
+        "GIT_ALLOW_PROTOCOL": allow_protocol,
+        "LC_ALL": "C",
+    })
+    return env
+
+
+def _inert_git(
+    repo: Path, *args: str, check: bool = True, timeout: int = INERT_GIT_TIMEOUT_S
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *_INERT_GIT_CONFIG_ARGS, *args],
+        capture_output=True, text=True, check=check, timeout=timeout,
+        env=_inert_git_env(allow_protocol=""),
+    )
+
+
+def _inert_rev(repo: Path, ref: str) -> str | None:
+    p = _inert_git(repo, "rev-parse", "--verify", "--quiet", ref, check=False)
+    out = (p.stdout or "").strip().lower()
+    return out if p.returncode == 0 and SHA_RE.fullmatch(out) else None
+
+
+def _fetch_origin_main(repo: Path, *, timeout: int = INERT_GIT_TIMEOUT_S) -> None:
+    """Fetch ONLY `refs/heads/main` from `origin` (never any PR ref)."""
+    argv = [
+        "git", "-C", str(repo),
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.sshCommand=/usr/bin/ssh", "-c", "core.attributesFile=/dev/null",
+        "-c", "core.quotePath=false", "-c", "protocol.ext.allow=never",
+        "-c", "credential.https://github.com.helper=",
+        "-c", "credential.https://github.com.helper=!/usr/bin/gh auth git-credential",
+        "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+        "origin", f"+refs/heads/{MAIN}:refs/remotes/origin/{MAIN}",
+    ]
+    p = subprocess.run(
+        argv, capture_output=True, text=True, check=False, timeout=timeout,
+        env=_inert_git_env(allow_protocol="https:ssh:file"),
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"git fetch origin/{MAIN} failed: {(p.stderr or p.stdout).strip()}")
+
+
+# ---------------------------------------------------------------------------
+# GitHub API helpers
 # ---------------------------------------------------------------------------
 
 def _gh_api(
-    path: str,
-    *,
-    method: str = "GET",
-    payload: dict[str, Any] | None = None,
-    timeout: int = 30,
-) -> tuple[int, Any]:
-    cmd = ["gh", "api", "-X", method, path, "-i"]
-    input_bytes: bytes | None = None
+    endpoint: str, *, method: str = "GET", payload: dict[str, Any] | None = None,
+    timeout: int = GITHUB_TIMEOUT_S,
+) -> tuple[int, Any, str]:
+    argv = ["gh", "api", "--include", "-X", method, endpoint]
+    data_in = None
     if payload is not None:
-        cmd += ["-H", "Content-Type: application/json", "--input", "-"]
-        input_bytes = json.dumps(payload).encode("utf-8")
-    proc = subprocess.run(
-        cmd,
-        input=input_bytes,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
-    raw = (proc.stdout or b"").decode("utf-8", "replace")
-    status = 0
-    body_text = ""
-    if raw:
-        sep = "\r\n\r\n" if "\r\n\r\n" in raw else "\n\n"
-        head, _, body_text = raw.partition(sep)
-        while body_text.startswith("HTTP/"):
-            head, _, body_text = body_text.partition(sep)
-        first = (head.splitlines() or [""])[0]
-        parts = first.split()
+        argv += ["--input", "-"]
+        data_in = json.dumps(payload).encode("utf-8")
+    p = subprocess.run(argv, input=data_in, capture_output=True, timeout=timeout, check=False)
+    raw = (p.stdout or b"").decode("utf-8", errors="replace")
+    err = (p.stderr or b"").decode("utf-8", errors="replace").strip()
+    status, body = 0, raw
+    while body.startswith("HTTP/"):
+        sep = "\r\n\r\n" if "\r\n\r\n" in body else "\n\n"
+        if sep not in body:
+            break
+        head, body = body.split(sep, 1)
+        parts = head.splitlines()[0].split() if head.splitlines() else []
         if len(parts) >= 2 and parts[1].isdigit():
             status = int(parts[1])
-    if status == 0:
-        err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-        return (0, {"error": err or f"gh api exited {proc.returncode}"})
-    try:
-        parsed = json.loads(body_text) if body_text.strip() else {}
-    except ValueError:
-        parsed = {"raw": body_text}
-    return status, parsed
-
-
-def verify_gh_user(gh_api: Callable[..., tuple[int, Any]] = _gh_api) -> dict[str, Any]:
-    status, data = gh_api("/user", timeout=20)
-    if status != 200 or not isinstance(data, dict) or not data.get("login"):
-        raise CarryOverError(
-            "gh_unauthenticated",
-            f"GitHub CLI is not signed in as the maintainer (HTTP {status}).",
-        )
-    return data
-
-
-def _check_github_terms_gate(
-    repo_slug: str,
-    head_sha: str,
-    *,
-    gh_api: Callable[..., tuple[int, Any]] = _gh_api,
-) -> dict[str, Any]:
-    """Verify the required GitHub Actions `Commit sign-off & CLA` check passed on `head_sha`."""
-    status, data = gh_api(
-        f"/repos/{repo_slug}/commits/{head_sha}/check-runs?per_page=100",
-        timeout=25,
-    )
-    if status != 200 or not isinstance(data, dict):
-        return {
-            "ok": False,
-            "state": "error",
-            "detail": f"Could not read GitHub check-runs for {head_sha[:10]} (HTTP {status}).",
-        }
-    runs = data.get("check_runs") or []
-    matches = [
-        r for r in runs
-        if isinstance(r, dict) and str(r.get("name") or "").strip() == REQUIRED_CHECK_NAME
-    ]
-    if not matches:
-        return {
-            "ok": False,
-            "state": "missing",
-            "detail": f"No '{REQUIRED_CHECK_NAME}' check run found on commit {head_sha[:10]}.",
-        }
-    matches.sort(key=lambda r: int(r.get("id") or 0))
-    latest = matches[-1]
-    run_status = str(latest.get("status") or "").lower()
-    conclusion = str(latest.get("conclusion") or "").lower()
-    if run_status != "completed":
-        return {
-            "ok": False,
-            "state": "pending",
-            "detail": f"The '{REQUIRED_CHECK_NAME}' check is still {run_status or 'running'} on commit {head_sha[:10]}.",
-        }
-    if conclusion != "success":
-        return {
-            "ok": False,
-            "state": conclusion or "failed",
-            "detail": f"The '{REQUIRED_CHECK_NAME}' check ended '{conclusion or 'failed'}' on commit {head_sha[:10]}.",
-        }
-    return {
-        "ok": True,
-        "state": "success",
-        "detail": f"{REQUIRED_CHECK_NAME} passed on {head_sha[:10]}.",
-    }
-
-
-def fetch_pr_state(
-    repo_slug: str,
-    pr_number: int,
-    *,
-    gh_api: Callable[..., tuple[int, Any]] = _gh_api,
-) -> dict[str, Any]:
-    status, pr = gh_api(f"/repos/{repo_slug}/pulls/{pr_number}", timeout=25)
-    if status != 200 or not isinstance(pr, dict):
-        raise CarryOverError(
-            "pr_fetch_failed",
-            f"Could not read pull request #{pr_number} on {repo_slug} (HTTP {status}).",
-        )
-    return pr
-
-
-def verify_pr_target_and_head(
-    pr: dict[str, Any],
-    *,
-    repo_slug: str,
-    pr_number: int,
-    expected_head_sha: str,
-    expected_base_ref: str = REQUIRED_BASE_REF,
-    phase: str = "before_accept",
-) -> tuple[str, str]:
-    """Verify PR is open, not draft, targets `expected_base_ref` on `repo_slug`,
-    and still sits at `expected_head_sha`. Returns `(head_sha, base_sha)`."""
-    if expected_base_ref != REQUIRED_BASE_REF:
-        raise CarryOverError(
-            "base_not_main",
-            f"Only pull requests targeting '{REQUIRED_BASE_REF}' can be accepted (got {expected_base_ref!r}).",
-        )
-    if not SHA_RE.fullmatch(expected_head_sha):
-        raise CarryOverError(
-            "missing_head_sha",
-            f"A 40-character --head-sha is required (got {expected_head_sha!r}).",
-        )
-    pr_state = str(pr.get("state") or "").lower()
-    if pr_state != "open":
-        raise CarryOverError(
-            "pr_not_open",
-            f"Pull request #{pr_number} is {pr_state or 'closed'}, not open.",
-        )
-    if pr.get("draft"):
-        raise CarryOverError(
-            "pr_draft",
-            f"Pull request #{pr_number} is still a draft.",
-        )
-    base_obj = pr.get("base") or {}
-    base_ref = str(base_obj.get("ref") or "")
-    base_sha = str(base_obj.get("sha") or "").strip().lower()
-    base_repo_full = str(((base_obj.get("repo") or {}).get("full_name")) or repo_slug)
-    if base_ref != expected_base_ref or base_repo_full.lower() != repo_slug.lower():
-        code = "base_moved" if phase == "before_merge" else "base_not_main"
-        raise CarryOverError(
-            code,
-            f"Pull request #{pr_number} targets '{base_repo_full}:{base_ref}' instead of "
-            f"'{repo_slug}:{expected_base_ref}'. Nothing merged.",
-        )
-    head_obj = pr.get("head") or {}
-    head_sha = str(head_obj.get("sha") or "").strip().lower()
-    if not SHA_RE.fullmatch(head_sha):
-        raise CarryOverError(
-            "missing_head_sha",
-            f"Pull request #{pr_number} has no valid head SHA.",
-        )
-    if head_sha != expected_head_sha.lower():
-        raise CarryOverError(
-            "head_moved",
-            f"Pull request #{pr_number} moved to {head_sha[:10]} after you read "
-            f"{expected_head_sha[:10]}. Re-read the updated pull request before accepting.",
-        )
-    return head_sha, base_sha
-
-
-def post_pr_comment(
-    repo_slug: str,
-    pr_number: int,
-    body: str,
-    *,
-    gh_api: Callable[..., tuple[int, Any]] = _gh_api,
-) -> dict[str, Any]:
-    text = body.strip()
-    if not text:
-        return {"posted": False, "reason": "empty comment"}
-    status, data = gh_api(
-        f"/repos/{repo_slug}/issues/{pr_number}/comments",
-        method="POST",
-        payload={"body": text},
-        timeout=25,
-    )
-    if status not in (200, 201) or not isinstance(data, dict):
-        return {
-            "posted": False,
-            "status": status,
-            "error": (data.get("message") if isinstance(data, dict) else str(data))[:300],
-        }
-    return {
-        "posted": True,
-        "url": str(data.get("html_url") or ""),
-        "id": data.get("id"),
-        "author": str((data.get("user") or {}).get("login") or ""),
-    }
-
-
-# ---------------------------------------------------------------------------
-# Commit fingerprinting, pushDeny, and exact post-merge verification
-# ---------------------------------------------------------------------------
-
-def _body_hash(body: str) -> str:
-    norm = body.replace("\r\n", "\n").rstrip("\n")
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
-
-
-def commit_fingerprint(repo: Path, sha: str) -> dict[str, Any]:
-    """Compute exact content + message + author fingerprint for a single commit.
-
-    Computes BOTH `patch_id` (`git patch-id --stable`) AND `diff_sha256`
-    (`git diff-tree --no-commit-id -p --binary --full-index --no-ext-diff
-    --no-textconv --no-renames`), plus `body_sha256` and exact author fields
-    read with NUL delimiters so no character in a commit message can inject
-    or split records.
-    """
-    meta = _safe_git(
-        repo, "show", "-s", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B", sha,
-    ).stdout
-    parts = meta.split("\x00", 5)
-    if len(parts) < 6:
-        raise CarryOverError("commit_read_failed", f"Could not inspect commit {sha[:10]}.")
-    got_sha, aname, aemail, cname, cemail, body = parts
-    raw_diff = subprocess.run(
-        [
-            "git", *_SAFE_GIT_FLAGS, "-C", str(repo),
-            "diff-tree", "--no-commit-id", "-p", "--root", "--binary",
-            "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
-            sha,
-        ],
-        capture_output=True,
-        check=True,
-        timeout=60,
-    ).stdout
-    diff_sha256 = hashlib.sha256(raw_diff).hexdigest()
-    pid_proc = subprocess.run(
-        ["git", "patch-id", "--stable"],
-        input=raw_diff,
-        capture_output=True,
-        check=False,
-        timeout=60,
-    )
-    pid_out = pid_proc.stdout.decode("utf-8", "replace").strip().split()
-    patch_id = pid_out[0] if pid_out else ""
-    return {
-        "sha": got_sha.strip().lower(),
-        "author_name": aname.strip(),
-        "author_email": aemail.strip(),
-        "committer_name": cname.strip(),
-        "committer_email": cemail.strip(),
-        "body": body,
-        "body_sha256": _body_hash(body),
-        "patch_id": patch_id,
-        "diff_sha256": diff_sha256,
-    }
-
-
-def _enumerate_linear_commits(repo: Path, base_sha: str, head_sha: str) -> list[str]:
-    """Return ordered commit SHAs in `base_sha..head_sha`; refuse merge commits."""
-    out = _safe_git(repo, "rev-list", "--parents", "--reverse", f"{base_sha}..{head_sha}").stdout
-    shas: list[str] = []
-    for line in out.splitlines():
-        cols = line.strip().split()
-        if not cols:
-            continue
-        if len(cols) > 2:
-            raise CarryOverError(
-                "has_merge_commits",
-                "Needs updating — this pull request contains merge commits and needs a clean rebase onto main.",
-                state="needs_update",
-            )
-        shas.append(cols[0].lower())
-    return shas
-
-
-def check_commits_against_push_deny(
-    deny_repo: Path,
-    objects_repo: Path,
-    shas: list[str],
-) -> list[str]:
-    """Scan every commit message, changed path, and added line against `loam.pushDeny`."""
-    big, allows, problems = wt.deny_rules(deny_repo)
-    if problems or not big:
-        return list(problems)
-    found: list[str] = []
-    for sha in shas:
-        meta = _safe_git(
-            objects_repo, "show", "-s", "--format=%an <%ae>%x00%B", sha,
-        ).stdout
-        author_line, body = (meta.split("\x00", 1) + [""])[:2]
-        for m in big.finditer(author_line):
-            found.append(f"{sha[:7]}: author names {m.group(0)!r}")
-        for m in big.finditer(body):
-            found.append(f"{sha[:7]}: commit message names {m.group(0)!r}")
-        diff = _safe_git(
-            objects_repo, "show", "--format=", "-U0", "--no-color",
-            "--no-renames", "--no-ext-diff", "--text", sha, check=False,
-        ).stdout
-        cur_path: str | None = None
-        for line in diff.splitlines():
-            if line.startswith("+++ "):
-                cur_path = line[6:] if line.startswith("+++ b/") else None
-                for m in big.finditer(cur_path or ""):
-                    found.append(f"{sha[:7]}: path {cur_path} names {m.group(0)!r}")
-            elif line.startswith("+") and cur_path:
-                for m in big.finditer(line[1:]):
-                    if not any(cur_path == w and rx.search(m.group(0)) for w, rx in allows):
-                        found.append(f"{sha[:7]}: {cur_path} adds {m.group(0)!r}")
-    return found
-
-
-def verify_merged_commits(
-    repo: Path,
-    base_sha: str,
-    new_sha: str,
-    expected_commits: list[dict[str, Any]],
-    *,
-    expected_tree: str,
-    deny_repo: Path | None = None,
-) -> list[str]:
-    """Strictly verify every commit in `base_sha..new_sha` and the final tree.
-
-    Checks EVERY commit regardless of author/committer identity (zero owner
-    exemption), requires BOTH `patch_id` AND `diff_sha256` AND `body_sha256`
-    plus exact author match, refuses merge commits, verifies `new_sha^{tree}
-    == expected_tree`, and enforces `loam.pushDeny`.
-    """
-    problems: list[str] = []
-    if not wt.is_ancestor(repo, base_sha, new_sha):
-        return [f"merged head {new_sha[:10]} is not a descendant of tested base {base_sha[:10]}"]
-    actual_tree = _tree_sha(repo, new_sha)
-    if actual_tree != expected_tree.lower():
-        problems.append(
-            f"merged tree {actual_tree[:10] or '?'} does not match tested tree {expected_tree[:10]}"
-        )
-    try:
-        actual_shas = _enumerate_linear_commits(repo, base_sha, new_sha)
-    except CarryOverError as exc:
-        problems.append(exc.message)
-        return problems
-    if len(actual_shas) != len(expected_commits):
-        problems.append(
-            f"merged commit count ({len(actual_shas)}) differs from expected ({len(expected_commits)})"
-        )
-        return problems
-    for idx, (sha, exp) in enumerate(zip(actual_shas, expected_commits)):
-        fp = commit_fingerprint(repo, sha)
-        if fp["diff_sha256"] != exp["diff_sha256"]:
-            problems.append(
-                f"commit {idx + 1} ({sha[:7]}): diff_sha256 mismatch "
-                f"(got {fp['diff_sha256'][:12]}, expected {exp['diff_sha256'][:12]})"
-            )
-        if fp["patch_id"] != exp["patch_id"]:
-            problems.append(
-                f"commit {idx + 1} ({sha[:7]}): patch_id mismatch "
-                f"(got {fp['patch_id'][:12]}, expected {exp['patch_id'][:12]})"
-            )
-        if fp["body_sha256"] != exp["body_sha256"]:
-            problems.append(
-                f"commit {idx + 1} ({sha[:7]}): commit message mismatch"
-            )
-        if (
-            fp["author_name"] != exp["author_name"]
-            or fp["author_email"].lower() != exp["author_email"].lower()
-        ):
-            problems.append(
-                f"commit {idx + 1} ({sha[:7]}): author mismatch "
-                f"(got {fp['author_name']} <{fp['author_email']}>, "
-                f"expected {exp['author_name']} <{exp['author_email']}>)"
-            )
-    if deny_repo is not None:
-        problems.extend(check_commits_against_push_deny(deny_repo, repo, actual_shas))
-    return problems
-
-
-# ---------------------------------------------------------------------------
-# Exact tree export (NO `git archive` — immune to `.gitattributes`)
-# ---------------------------------------------------------------------------
-
-def _git_tree_sort_key(name: str, is_dir: bool) -> bytes:
-    """Git's exact tree-entry sorting key (directories sort with trailing `/`)."""
-    raw = name.encode("utf-8")
-    return raw + (b"/" if is_dir else b"")
-
-
-def compute_dir_git_tree_sha(root: Path) -> str:
-    """Compute the exact git tree SHA-1 directly from a directory on disk.
-
-    Reads raw bytes, symlink targets, and executable bits without invoking git
-    or consulting `.gitattributes`. Proves the exported directory matches
-    `HEAD^{tree}` byte-for-byte, mode-for-mode, and symlink-for-symlink.
-    """
-    def _hash_dir(cur: Path) -> bytes:
-        entries: list[tuple[bytes, bytes]] = []
-        for child in cur.iterdir():
-            name = child.name
-            if name == ".git":
-                continue
-            st = os.lstat(child)
-            if stat.S_ISLNK(st.st_mode):
-                target = os.readlink(child).encode("utf-8")
-                blob = f"blob {len(target)}\0".encode("ascii") + target
-                oid = hashlib.sha1(blob).digest()
-                entries.append((_git_tree_sort_key(name, False), b"120000 " + name.encode("utf-8") + b"\0" + oid))
-            elif stat.S_ISDIR(st.st_mode):
-                oid = _hash_dir(child)
-                entries.append((_git_tree_sort_key(name, True), b"40000 " + name.encode("utf-8") + b"\0" + oid))
-            elif stat.S_ISREG(st.st_mode):
-                data = child.read_bytes()
-                mode = b"100755" if (st.st_mode & 0o111) else b"100644"
-                blob = f"blob {len(data)}\0".encode("ascii") + data
-                oid = hashlib.sha1(blob).digest()
-                entries.append((_git_tree_sort_key(name, False), mode + b" " + name.encode("utf-8") + b"\0" + oid))
-            else:
-                raise CarryOverError(
-                    "unsupported_tree_entry",
-                    f"Unsupported non-regular filesystem entry in test tree: {child}",
-                )
-        entries.sort(key=lambda item: item[0])
-        payload = b"".join(raw for _, raw in entries)
-        header = f"tree {len(payload)}\0".encode("ascii")
-        return hashlib.sha1(header + payload).digest()
-
-    return _hash_dir(root).hex()
-
-
-def _validate_rel_path(rel_path: str) -> list[str]:
-    if not rel_path or rel_path.startswith("/") or "\x00" in rel_path:
-        raise CarryOverError("unsafe_tree_path", f"Refused unsafe path in tree: {rel_path!r}")
-    parts = rel_path.split("/")
-    for part in parts:
-        if part in ("", ".", "..", ".git"):
-            raise CarryOverError("unsafe_tree_path", f"Refused unsafe path component in tree: {rel_path!r}")
-    return parts
-
-
-def _validate_symlink_target(rel_parts: list[str], target: str) -> None:
-    if not target or target.startswith("/") or "\x00" in target:
-        raise CarryOverError(
-            "unsafe_symlink",
-            f"Refused absolute or empty symlink at {'/'.join(rel_parts)!r} -> {target!r}",
-        )
-    # Lexically resolve relative to the symlink's parent inside the repo root.
-    stack = list(rel_parts[:-1])
-    for seg in target.split("/"):
-        if seg in ("", "."):
-            continue
-        if seg == "..":
-            if not stack:
-                raise CarryOverError(
-                    "unsafe_symlink",
-                    f"Refused escaping symlink at {'/'.join(rel_parts)!r} -> {target!r}",
-                )
-            stack.pop()
-        elif seg == ".git":
-            raise CarryOverError(
-                "unsafe_symlink",
-                f"Refused symlink targeting .git at {'/'.join(rel_parts)!r} -> {target!r}",
-            )
-        else:
-            stack.append(seg)
-
-
-def export_exact_tree(repo: Path, ref: str, dest: Path) -> str:
-    """Export `ref` from `repo` into `dest` directly from git object data.
-
-    Never uses `git archive` (immune to `.gitattributes` `export-ignore`,
-    `export-subst`, and filters). Refuses submodules (`160000`), unsupported
-    modes, unsafe paths, and escaping/absolute symlinks, and verifies the
-    unpacked directory's pure-Python git tree SHA equals `ref^{tree}`.
-    """
-    expected_tree = _tree_sha(repo, ref)
-    if not SHA_RE.fullmatch(expected_tree):
-        raise CarryOverError("tree_missing", f"Could not resolve tree hash for {ref}.")
-
-    ls_proc = subprocess.run(
-        ["git", *_SAFE_GIT_FLAGS, "-C", str(repo), "ls-tree", "-r", "-z", ref],
-        capture_output=True,
-        check=True,
-        timeout=120,
-    )
-    entries: list[tuple[str, str, str, list[str]]] = []
-    for raw_rec in ls_proc.stdout.split(b"\x00"):
-        if not raw_rec:
-            continue
-        meta_b, sep, path_b = raw_rec.partition(b"\t")
-        if not sep:
-            raise CarryOverError("tree_parse_failed", "Malformed ls-tree record.")
-        meta_parts = meta_b.decode("ascii").split()
-        if len(meta_parts) != 3:
-            raise CarryOverError("tree_parse_failed", f"Malformed ls-tree header: {meta_b!r}")
-        mode, obj_type, oid = meta_parts
-        rel_path = path_b.decode("utf-8", "strict")
-        if mode not in ALLOWED_TREE_MODES or obj_type != "blob":
-            raise CarryOverError(
-                "unsupported_tree_entry",
-                f"Refused unsupported tree entry '{rel_path}' (mode={mode}, type={obj_type}); "
-                f"submodules and non-regular entries are not supported in automated carry-over.",
-            )
-        rel_parts = _validate_rel_path(rel_path)
-        entries.append((mode, oid, rel_path, rel_parts))
-
-    dest.mkdir(parents=True, exist_ok=True)
-    if not entries:
-        actual = compute_dir_git_tree_sha(dest)
-        if actual != expected_tree:
-            raise CarryOverError("tree_export_mismatch", "Exported empty tree hash mismatch.")
-        return expected_tree
-
-    # Batch-read all blobs in one `git cat-file --batch` pass.
-    batch_in = "".join(f"{oid}\n" for _, oid, _, _ in entries).encode("ascii")
-    cat = subprocess.Popen(
-        ["git", *_SAFE_GIT_FLAGS, "-C", str(repo), "cat-file", "--batch"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert cat.stdin is not None and cat.stdout is not None and cat.stderr is not None
-    # Feed OIDs from a helper thread or write all if small; use communicate-free streaming via thread.
-    import threading
-    write_err: list[BaseException] = []
-
-    def _feed() -> None:
+        if status != 100:
+            break
+    parsed: Any = None
+    if body.strip():
         try:
-            cat.stdin.write(batch_in)
-            cat.stdin.close()
-        except BaseException as exc:  # noqa: BLE001
-            write_err.append(exc)
-
-    feeder = threading.Thread(target=_feed, daemon=True)
-    feeder.start()
-
-    try:
-        for mode, oid, rel_path, rel_parts in entries:
-            header_line = cat.stdout.readline()
-            if not header_line:
-                raise CarryOverError("tree_export_failed", f"Unexpected EOF reading blob {oid}")
-            hdr = header_line.decode("ascii").strip().split()
-            if len(hdr) != 3 or hdr[1] != "blob":
-                raise CarryOverError("tree_export_failed", f"Unexpected cat-file header for {rel_path}: {hdr}")
-            size = int(hdr[2])
-            data = cat.stdout.read(size)
-            if len(data) != size:
-                raise CarryOverError("tree_export_failed", f"Short read for blob {oid} ({rel_path})")
-            trailing_nl = cat.stdout.read(1)
-            if trailing_nl != b"\n":
-                raise CarryOverError("tree_export_failed", f"Framing error reading blob {oid}")
-
-            out_path = dest.joinpath(*rel_parts)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            if mode == "120000":
-                target = data.decode("utf-8", "strict")
-                _validate_symlink_target(rel_parts, target)
-                os.symlink(target, out_path)
-            else:
-                out_path.write_bytes(data)
-                os.chmod(out_path, 0o755 if mode == "100755" else 0o644)
-    finally:
-        feeder.join(timeout=10)
-        cat.stdout.close()
-        stderr_data = cat.stderr.read()
-        cat.stderr.close()
-        rc = cat.wait(timeout=30)
-
-    if write_err:
-        raise CarryOverError("tree_export_failed", f"Error feeding cat-file: {write_err[0]}")
-    if rc != 0:
-        raise CarryOverError(
-            "tree_export_failed",
-            f"git cat-file --batch failed (exit {rc}): {stderr_data.decode('utf-8', 'replace')[:300]}",
-        )
-
-    # Final cryptographic proof: recompute the git tree hash directly from disk.
-    actual_tree = compute_dir_git_tree_sha(dest)
-    if actual_tree != expected_tree:
-        raise CarryOverError(
-            "tree_export_mismatch",
-            f"Exported test directory tree hash {actual_tree[:10]} != expected {expected_tree[:10]}.",
-        )
-    return actual_tree
+            parsed = json.loads(body)
+        except json.JSONDecodeError:
+            parsed = None
+    if p.returncode != 0 and status == 0:
+        return 0, parsed, err or body.strip() or f"gh api exited {p.returncode}"
+    return status, parsed, err
 
 
-# ---------------------------------------------------------------------------
-# Airtight allowlist test seal (zero host sockets, zero host shared dirs, bounded)
-# ---------------------------------------------------------------------------
+def _gh_api_paginated(
+    endpoint: str, *, list_key: str | None = None, max_pages: int = 10,
+    timeout: int = GITHUB_TIMEOUT_S,
+) -> tuple[list[dict[str, Any]], bool]:
+    items: list[dict[str, Any]] = []
+    sep = "&" if "?" in endpoint else "?"
+    for page in range(1, max_pages + 1):
+        url = f"{endpoint}{sep}per_page=100&page={page}"
+        st, data, err = _gh_api(url, timeout=timeout)
+        if st < 200 or st >= 300 or data is None:
+            raise RuntimeError(f"GitHub API {url} failed (HTTP {st}): {err or data}")
+        batch = data.get(list_key) if (list_key and isinstance(data, dict)) else data
+        if not isinstance(batch, list):
+            raise RuntimeError(f"GitHub API {url} returned unexpected shape")
+        items.extend(x for x in batch if isinstance(x, dict))
+        if len(batch) < 100:
+            return items, False
+    return items, True
 
-def _systemd_scope_available() -> bool:
-    if shutil.which("systemd-run") is None:
-        return False
-    env = dict(os.environ)
-    uid = os.getuid()
-    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
-    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
-    try:
-        r = subprocess.run(
-            ["systemd-run", "--user", "--scope", "-q", "-p", "TasksMax=16", "--", "true"],
-            capture_output=True, text=True, check=False, timeout=10, env=env,
-        )
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+
+def _fetch_tree_map(repo_slug: str, sha: str) -> tuple[dict[str, dict[str, str]], bool]:
+    st, data, err = _gh_api(f"repos/{repo_slug}/git/trees/{sha}?recursive=1")
+    if st < 200 or st >= 300 or not isinstance(data, dict):
+        raise RuntimeError(f"GitHub git/trees/{sha} failed (HTTP {st}): {err or data}")
+    out = {
+        str(e["path"]): {"mode": str(e.get("mode") or ""), "type": str(e.get("type") or ""), "sha": str(e.get("sha") or "")}
+        for e in (data.get("tree") or []) if isinstance(e, dict) and e.get("path")
+    }
+    return out, bool(data.get("truncated"))
 
 
-def untrusted_test_argv(
-    project: eng.Project,
-    exported_src: Path,
-    command: str,
-    stage_dir: Path,
+def verify_github_checks(
+    check_runs: list[dict[str, Any]],
+    workflow_runs: list[dict[str, Any]],
     *,
-    rlimit_as_bytes: int | None = DEFAULT_RLIMIT_AS_BYTES,
-    tasks_max: int = DEFAULT_TASKS_MAX,
-    fsize_bytes: int = DEFAULT_FSIZE_BYTES,
-) -> tuple[list[str], Path]:
-    """Build an airtight allowlist Linux namespace test command for untrusted code.
-
-    Isolation properties:
-      - `unshare -Urmnpif --mount-proc`: isolated User, Mount, Network, PID,
-        and IPC namespaces (loopback `lo` only; no host routes, no host
-        loopback services, no SysV IPC or POSIX mqueue sharing).
-      - Masks `/run` (ro empty tmpfs — hides `/run/dbus/system_bus_socket`,
-        `/run/systemd/resolve`, `/run/lock`, `/run/user/*`), `/var/run` (if
-        non-symlink dir), `/etc/loam` (ro), `/dev/mqueue` (ro), and binds an
-        empty ro file over `/etc/resolv.conf` so neither host Unix sockets nor
-        libc/systemd DNS resolution can answer.
-      - Replaces `$HOME`, `/tmp`, `/var/tmp`, and `/dev/shm` with private
-        size-bounded RAM `tmpfs` mounts — zero host-shared writable directories.
-      - Exposes only read-only `MCP_VENV` and `uv` (via `mount --bind -o ro`).
-      - Copies `exported_src` (already verified against `HEAD^{tree}` by
-        `export_exact_tree`) into `/tmp/work` and initializes a fresh 1-commit
-        git repo with `core.attributesfile=/dev/null` and `core.autocrlf=false`.
-      - Drops privileges via `unshare -U --map-user=<uid> --map-group=<gid>` +
-        `setpriv --no-new-privs` + `prlimit --as=... --nproc=... --fsize=...` +
-        `env -i`.
-    """
-    uid, gid = os.getuid(), os.getgid()
-    real_home = Path(os.path.expanduser("~"))
-    venv_dir = lc.MCP_VENV
-    uv_bin = shutil.which("uv")
-    have_venv = venv_dir.is_dir()
-    have_uv = bool(uv_bin and Path(uv_bin).is_file())
-
-    inner_work = "/tmp/work"
-    inner_home = str(real_home)
-    inner_venv = f"{inner_home}/.local/share/loam/mcp-venv"
-    inner_uv = f"{inner_home}/.local/bin/uv"
-    inner_cfg = "/tmp/seal-loam.toml"
-    inner_locks = "/tmp/seal-locks"
-    inner_path = f"{inner_home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    seal_email = f"seal+{uid}@seal.invalid"
-
-    steps = [
-        "set -e",
-        "ip link set lo up 2>/dev/null || true",
-        # Stage exported source, venv, and uv BEFORE replacing /tmp and $HOME.
-        "mkdir -p /tmp/.seal-stage /tmp/.seal-stage/src /tmp/.seal-stage/venv",
-        f"mount --bind {_q(str(exported_src))} /tmp/.seal-stage/src",
-    ]
-    if have_venv:
-        steps.append(f"mount --bind {_q(str(venv_dir))} /tmp/.seal-stage/venv")
-    if have_uv:
-        steps += [
-            ": > /tmp/.seal-stage/uv",
-            f"mount --bind {_q(str(uv_bin))} /tmp/.seal-stage/uv",
-        ]
-
-    # Mask host sockets, host IPC, host shared tmp/shm, host /etc/loam, and $HOME.
-    steps += [
-        "mount -t tmpfs -o ro,nosuid,nodev,noexec,size=64k,mode=0555 loam-no-run /run",
-        "[ -d /var/run ] && [ ! -L /var/run ] && mount -t tmpfs -o ro,nosuid,nodev,noexec,size=64k,mode=0555 loam-no-varrun /var/run || true",
-        "[ -d /etc/loam ] && mount -t tmpfs -o ro,nosuid,nodev,noexec,size=64k,mode=0555 loam-no-etcloam /etc/loam || true",
-        "[ -d /dev/mqueue ] && mount -t tmpfs -o ro,nosuid,nodev,noexec,size=64k,mode=0555 loam-no-mqueue /dev/mqueue || true",
-        "mount -t tmpfs -o nosuid,nodev,size=128m,mode=1777 loam-seal-vartmp /var/tmp",
-        "mount -t tmpfs -o nosuid,nodev,noexec,size=64m,mode=1777 loam-seal-shm /dev/shm",
-        f"mount -t tmpfs -o nosuid,nodev,size=128m,mode=0700 loam-seal-home {_q(inner_home)}",
-        "mkdir -p /tmp/.seal-newtmp",
-        "mount -t tmpfs -o nosuid,nodev,size=512m,mode=1777 loam-seal-tmp /tmp/.seal-newtmp",
-        "mkdir -p /tmp/.seal-newtmp/work /tmp/.seal-newtmp/seal-locks",
-        "cp -a /tmp/.seal-stage/src/. /tmp/.seal-newtmp/work/",
-        ": > /tmp/.seal-newtmp/.empty-resolv",
-        "chmod 0444 /tmp/.seal-newtmp/.empty-resolv",
-        "[ -e /etc/resolv.conf ] && mount --bind -o ro /tmp/.seal-newtmp/.empty-resolv /etc/resolv.conf 2>/dev/null || true",
-    ]
-    if have_venv:
-        steps += [
-            f"mkdir -p {_q(inner_venv)}",
-            f"mount --bind -o ro /tmp/.seal-stage/venv {_q(inner_venv)}",
-        ]
-    if have_uv:
-        steps += [
-            f"mkdir -p {_q(str(Path(inner_uv).parent))}",
-            f": > {_q(inner_uv)}",
-            f"mount --bind -o ro /tmp/.seal-stage/uv {_q(inner_uv)}",
-        ]
-
-    steps += [
-        "mount --move /tmp/.seal-newtmp /tmp",
-        "rm -rf /tmp/.seal-stage 2>/dev/null || true",
-        f"printf '[install]\\nname = \"Seal\"\\n[paths]\\nhome = \"%s\"\\nagents = \"%s\"\\n' {_q(inner_home)} {_q(inner_work)} > {_q(inner_cfg)}",
-        "chmod 0444 " + _q(inner_cfg),
-        f"mkdir -p {_q(inner_home + '/vault')} {_q(inner_home + '/ai-labs')} {_q(inner_home + '/plugins')}",
-        f"cd {_q(inner_work)}",
-        # Clean 1-commit git repo inside tmpfs; disable attributes & autocrlf so
-        # `.gitattributes` inside the PR cannot transform checked-in files.
-        "git -c init.defaultBranch=main -c core.autocrlf=false init -q",
-        "git config user.name 'Seal Runner'",
-        f"git config user.email {_q(seal_email)}",
-        "git config core.autocrlf false",
-        "git config core.attributesfile /dev/null",
-        "GIT_ATTR_NOSYSTEM=1 git add -A",
-        "git commit -q -m 'Sealed test tree'",
-    ]
-
-    inner_cmd = wt._shell_term_wrapper(command)  # noqa: SLF001
-    prlimit_bits: list[str] = []
-    if shutil.which("prlimit"):
-        prlimit_bits = ["prlimit"]
-        if rlimit_as_bytes is not None:
-            prlimit_bits.append(f"--as={int(rlimit_as_bytes)}")
-        prlimit_bits += [
-            f"--nproc={int(tasks_max)}",
-            f"--fsize={int(fsize_bytes)}",
-            "--",
-        ]
-    exec_argv = [
-        "unshare", "-U", f"--map-user={uid}", f"--map-group={gid}",
-        "setpriv", "--no-new-privs", "--",
-        *prlimit_bits,
-        "env", "-i",
-        f"PATH={inner_path}",
-        f"HOME={inner_home}",
-        "TMPDIR=/tmp",
-        "LOAM_OFFLINE=1",
-        f"LOAM_CONFIG={inner_cfg}",
-        f"LOAM_LOCK_DIR={inner_locks}",
-        "GIT_ATTR_NOSYSTEM=1",
-        "LANG=C.UTF-8",
-        "LC_ALL=C.UTF-8",
-        "sh", "-c", inner_cmd,
-    ]
-    steps.append("exec " + " ".join(_q(a) for a in exec_argv))
-    script = "\n".join(steps)
-    return ["unshare", "-Urmnpif", "--mount-proc", "sh", "-c", script], stage_dir
-
-
-def run_untrusted_tests(
-    project: eng.Project,
-    tree: Path,
-    *,
-    expected_tree: str | None = None,
-    command: str | None = None,
-    timeout_seconds: float = DEFAULT_TEST_TIMEOUT_SECONDS,
-    memory_max_bytes: int = DEFAULT_MEMORY_MAX_BYTES,
-    rlimit_as_bytes: int | None = None,
-    tasks_max: int = DEFAULT_TASKS_MAX,
-    fsize_bytes: int = DEFAULT_FSIZE_BYTES,
-    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
-    max_total_output_bytes: int = DEFAULT_MAX_TOTAL_OUTPUT_BYTES,
-    use_cgroup: bool = True,
-) -> tuple[bool | None, str | None, str]:
-    """Run tests on an exact, attribute-immune export inside the allowlist seal.
-
-    Enforces wall-clock timeout, cgroup v2 `MemoryMax`/`TasksMax` (when
-    available), per-process `prlimit` (`RLIMIT_AS` when cgroup is inactive or
-    explicitly set, plus `NPROC` and `FSIZE`), and bounded streaming output
-    (kills the process group if output exceeds `max_total_output_bytes` and
-    keeps only the trailing `max_output_bytes`).
-    """
-    cmd = command if command is not None else wt.test_command(project)
-    if not cmd:
-        return None, None, ""
-    want_tree = (expected_tree or _tree_sha(tree, "HEAD")).lower()
-    stage_dir = Path(tempfile.mkdtemp(prefix="loam-untrusted-seal-"))
-    try:
-        exported_src = stage_dir / "src"
-        actual_tree = export_exact_tree(tree, "HEAD", exported_src)
-        if want_tree and actual_tree != want_tree:
-            raise CarryOverError(
-                "tree_export_mismatch",
-                f"Exported tree {actual_tree[:10]} != expected {want_tree[:10]}.",
-            )
-        cgroup_active = bool(use_cgroup and _systemd_scope_available())
-        effective_as = rlimit_as_bytes if rlimit_as_bytes is not None else (
-            None if cgroup_active else DEFAULT_RLIMIT_AS_BYTES
-        )
-        argv, cwd = untrusted_test_argv(
-            project,
-            exported_src,
-            cmd,
-            stage_dir,
-            rlimit_as_bytes=effective_as,
-            tasks_max=tasks_max,
-            fsize_bytes=fsize_bytes,
-        )
-        run_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-        if cgroup_active:
-            uid = os.getuid()
-            run_env["XDG_RUNTIME_DIR"] = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")
-            run_env["DBUS_SESSION_BUS_ADDRESS"] = os.environ.get(
-                "DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus",
-            )
-            argv = [
-                "systemd-run", "--user", "--scope", "-q",
-                "-p", f"MemoryMax={int(memory_max_bytes)}",
-                "-p", "MemorySwapMax=0",
-                "-p", f"TasksMax={int(tasks_max)}",
-                "--",
-                *argv,
-            ]
-
-        proc = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            env=run_env,
-            start_new_session=True,
-        )
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        os.set_blocking(fd, False)
-
-        buf = bytearray()
-        total_bytes = 0
-        deadline = time.monotonic() + float(timeout_seconds)
-        abort_reason: str | None = None
-
-        def _kill_group() -> None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=_TERM_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    pass
-
-        try:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    abort_reason = f"test suite exceeded {timeout_seconds:g}s wall-clock ceiling"
-                    _kill_group()
-                    break
-                ready, _, _ = select.select([fd], [], [], min(0.25, remaining))
-                if ready:
-                    try:
-                        chunk = os.read(fd, 65536)
-                    except BlockingIOError:
-                        chunk = b""
-                    if not chunk:
-                        break
-                    total_bytes += len(chunk)
-                    buf.extend(chunk)
-                    if len(buf) > max_output_bytes:
-                        del buf[: len(buf) - max_output_bytes]
-                    if total_bytes > max_total_output_bytes:
-                        abort_reason = (
-                            f"test output exceeded hard limit ({max_total_output_bytes} bytes); killed"
-                        )
-                        _kill_group()
-                        break
-                elif proc.poll() is not None:
-                    # Drain any last buffered bytes before exiting.
-                    while True:
-                        try:
-                            chunk = os.read(fd, 65536)
-                        except BlockingIOError:
-                            break
-                        if not chunk:
-                            break
-                        total_bytes += len(chunk)
-                        buf.extend(chunk)
-                        if len(buf) > max_output_bytes:
-                            del buf[: len(buf) - max_output_bytes]
-                    break
-        finally:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-
-        if proc.poll() is None:
-            _kill_group()
-
-        text = buf.decode("utf-8", "replace")
-        if abort_reason is not None:
-            body = wt.tail(text)
-            return False, cmd, (body + "\n" if body else "") + abort_reason
-        return proc.returncode == 0, cmd, wt.tail(text)
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-
-
-# ---------------------------------------------------------------------------
-# Strict `local main == origin/main` & persistent sync hold
-# ---------------------------------------------------------------------------
-
-def write_sync_hold(repo: Path, info: dict[str, Any]) -> Path:
-    """Persist `<repo>/.git/loam-sync-hold.json` so ordinary landings refuse
-    loudly until a human inspects and resolves a post-merge sync/tree failure."""
-    hold_path = wt.sync_hold_path(repo)
-    payload = {**info, "recorded_at": _now_iso()}
-    tmp = hold_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, hold_path)
-    return hold_path
-
-
-def require_exact_origin_main(
-    repo: Path,
-    *,
-    expected_sha: str | None = None,
-    allow_fast_forward: bool = True,
+    required_checks: tuple[str, ...] = DEFAULT_REQUIRED_CHECKS,
 ) -> tuple[bool, str, str]:
-    """Require canonical `main` to match `origin/main` with zero drift.
+    for wr in workflow_runs:
+        if str(wr.get("status") or "").lower() == "action_required":
+            return False, "checks_waiting_approval", "GitHub checks are waiting for workflow approval."
+    latest: dict[str, dict[str, Any]] = {}
+    for cr in check_runs:
+        name = str(cr.get("name") or "").strip()
+        if name and (name not in latest or int(cr.get("id") or 0) >= int(latest[name].get("id") or 0)):
+            latest[name] = cr
 
-    Refuses if a sync hold is active, if `git fetch origin main` fails, if
-    local `main` is ahead or diverged, or if `expected_sha` is supplied and
-    either `local` or `origin/main` moved away from it.
-    Returns `(ok, code_or_sha, detail)`.
-    """
-    hold = wt.sync_hold_path(repo)
-    if hold.is_file():
-        return (
-            False,
-            "sync_held",
-            f"Canonical main sync is held ({hold.name}); inspect local main vs origin/main "
-            f"and remove that file before accepting or landing.",
-        )
-    if not wt.has_remote(repo):
-        return False, "no_remote", f"Canonical checkout {repo} has no origin remote."
-    if wt.local_main(repo):
-        return False, "local_main", "This install tracks a release's own local main."
-    if (_safe_git(repo, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip() != wt.MAIN):
-        return False, "not_on_main", f"Canonical checkout {repo} is not on {wt.MAIN}."
-    fetch = _safe_git(repo, "fetch", "--quiet", "origin", wt.MAIN, check=False, timeout=120)
-    if fetch.returncode != 0:
-        return (
-            False,
-            "fetch_failed",
-            f"Could not fetch origin/{wt.MAIN}: {(fetch.stderr or fetch.stdout).strip()[:300]}",
-        )
-    local = (wt.rev(repo, wt.MAIN) or "").lower()
-    remote = (wt.rev(repo, f"origin/{wt.MAIN}") or "").lower()
-    if not local or not remote:
-        return False, "missing_ref", "Could not resolve local main or origin/main."
-    if expected_sha is not None:
-        want = expected_sha.lower()
-        if local != want:
-            return (
-                False,
-                "local_moved",
-                f"Local main moved from {want[:10]} to {local[:10]} before merge.",
-            )
-        if remote != want:
-            return (
-                False,
-                "origin_moved",
-                f"origin/{wt.MAIN} moved from {want[:10]} to {remote[:10]} before merge.",
-            )
-        return True, local, ""
-    if local == remote:
-        return True, local, ""
-    if allow_fast_forward and wt.is_ancestor(repo, local, remote):
-        ff = _safe_git(repo, "merge", "--ff-only", remote, check=False)
-        if ff.returncode != 0:
-            return (
-                False,
-                "ff_failed",
-                f"Could not fast-forward local main to origin/{wt.MAIN} ({remote[:10]}): {ff.stderr.strip()[:300]}",
-            )
-        return True, remote, ""
-    if wt.is_ancestor(repo, remote, local):
-        return (
-            False,
-            "local_ahead",
-            f"Local main ({local[:10]}) is ahead of origin/{wt.MAIN} ({remote[:10]}). "
-            f"Push or resolve unpushed local commits before accepting an outside PR.",
-        )
-    return (
-        False,
-        "diverged",
-        f"Local main ({local[:10]}) and origin/{wt.MAIN} ({remote[:10]}) have diverged.",
-    )
+    pending, failed = [], []
+    for req in required_checks:
+        cr = latest.get(req)
+        if not cr:
+            pending.append(f"{req} (missing)")
+        elif str(cr.get("status") or "").lower() != "completed":
+            pending.append(f"{req} ({cr.get('status') or 'pending'})")
+        elif str(cr.get("conclusion") or "").lower() != "success":
+            failed.append(f"{req} ({cr.get('conclusion') or 'failed'})")
+    for name, cr in latest.items():
+        if name in required_checks:
+            continue
+        st = str(cr.get("status") or "").lower()
+        concl = str(cr.get("conclusion") or "").lower()
+        if st != "completed":
+            pending.append(f"{name} ({st or 'pending'})")
+        elif concl in {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}:
+            failed.append(f"{name} ({concl})")
+    if failed:
+        return False, "checks_failed", "GitHub checks did not pass: " + ", ".join(failed)
+    if pending:
+        return False, "checks_pending", "GitHub checks have not finished yet: " + ", ".join(pending)
+    return True, "ok", f"All {len(required_checks)} required GitHub checks passed."
 
 
-# ---------------------------------------------------------------------------
-# GitHub rebase-merge + post-merge verification
-# ---------------------------------------------------------------------------
-
-def github_rebase_merge(
-    repo_slug: str,
-    pr_number: int,
-    head_sha: str,
+def verify_pr_commits_and_compose_message(
     *,
-    gh_api: Callable[..., tuple[int, Any]] = _gh_api,
-) -> dict[str, Any]:
-    """Call GitHub's `PUT /repos/<repo>/pulls/<n>/merge` with `merge_method: rebase`
-    pinned strictly to `head_sha`."""
-    status, data = gh_api(
-        f"/repos/{repo_slug}/pulls/{pr_number}/merge",
-        method="PUT",
-        payload={"merge_method": "rebase", "sha": head_sha},
-        timeout=60,
+    pr_number: int, pr_title: str, opener_login: str, pr_author_association: str,
+    base_repo: str, head_repo: str, gh_commits: list[dict[str, Any]], cla_text: str | None,
+) -> tuple[bool, str, str, str, str, list[str]]:
+    if not gh_commits:
+        return False, "no_commits", f"Pull request #{pr_number} has no commits.", "", "", []
+    meta = pr_terms.parse_cla_metadata(cla_text or "")
+    cla_version = meta.get("version") or pr_terms.CLA_VERSION
+    cla_owner_login = meta.get("owner_login") or ""
+
+    commit_dicts: list[dict[str, Any]] = []
+    verified_logins: dict[str, str] = {}
+    for c in gh_commits:
+        sha = str(c.get("sha") or "")
+        info = c.get("commit") if isinstance(c.get("commit"), dict) else {}
+        author = info.get("author") if isinstance(info.get("author"), dict) else {}
+        msg = str(info.get("message") or "")
+        commit_dicts.append({
+            "sha": sha,
+            "author_name": str(author.get("name") or ""),
+            "author_email": str(author.get("email") or ""),
+            "subject": msg.splitlines()[0] if msg else "",
+            "body": msg,
+        })
+        if isinstance(c.get("author"), dict) and c["author"].get("login"):
+            verified_logins[sha] = str(c["author"]["login"])
+
+    terms = pr_terms.check_commits(
+        commit_dicts, base_repo=base_repo, head_repo=head_repo,
+        pr_user=opener_login, pr_author_association=pr_author_association,
+        expected_version=cla_version, owner_login=cla_owner_login,
+        verified_logins=verified_logins,
     )
-    if status != 200 or not isinstance(data, dict) or not data.get("merged"):
-        msg = (data.get("message") if isinstance(data, dict) else str(data)) or f"HTTP {status}"
-        code = "head_moved" if status == 409 else "gh_merge_failed"
-        return {
-            "ok": False,
-            "code": code,
-            "status": status,
-            "merged_on_github": False,
-            "detail": f"GitHub rebase-merge refused (HTTP {status}): {msg[:300]}",
-        }
-    return {
-        "ok": True,
-        "merged_on_github": True,
-        "sha": str(data.get("sha") or "").strip().lower(),
-    }
+    if not terms.get("ok"):
+        return False, "terms_failed", pr_terms.format_check_report(terms), "", "", []
+
+    seen_t: set[str] = set()
+    trailers: list[str] = []
+    co_authors: list[str] = []
+    seen_co: set[str] = set()
+    for cd in commit_dicts:
+        for line in pr_terms.trailer_lines(cd["body"]):
+            if pr_terms.DCO_PARSE_RE.match(line) or pr_terms.cla_re(cla_version).match(line):
+                norm = " ".join(line.strip().split()).lower()
+                if norm not in seen_t:
+                    seen_t.add(norm)
+                    trailers.append(line.strip())
+        a_name, a_email = cd["author_name"].strip(), cd["author_email"].strip()
+        if a_name and a_email:
+            gh_login = (verified_logins.get(cd["sha"]) or "").lower()
+            is_opener = (gh_login == opener_login.lower()) or pr_terms.is_noreply_for(a_email, opener_login)
+            if not is_opener and a_email.lower() not in seen_co:
+                seen_co.add(a_email.lower())
+                co_authors.append(f"Co-authored-by: {a_name} <{a_email}>")
+
+    clean_title = re.sub(r"[\x00-\x1f\x7f]", "", " ".join(str(pr_title or f"PR #{pr_number}").split())).strip()[:110]
+    suffix = f" (#{pr_number})"
+    commit_title = clean_title if clean_title.endswith(suffix) else f"{clean_title}{suffix}"
+    lines = [f"Pull request #{pr_number} by @{opener_login}."]
+    if co_authors or trailers:
+        lines.extend(["", *(co_authors + trailers)])
+    return True, "ok", "", commit_title, "\n".join(lines) + "\n", trailers
+
+
+def _load_deny_patterns(canonical: Path, deny_override: list[str] | None) -> tuple[re.Pattern | None, list[tuple[str, re.Pattern]], list[str]]:
+    if deny_override is not None:
+        pats = [re.escape(w) for w in deny_override if w]
+        return (re.compile("|".join(pats), re.IGNORECASE) if pats else None), [], []
+    return wt.deny_rules(canonical)
+
+
+def _scan_text_against_deny(
+    *, commit_title: str, commit_message: str, paths: list[str],
+    added_lines: list[tuple[str, str]],
+    deny_rule: tuple[re.Pattern | None, list[tuple[str, re.Pattern]], list[str]] | list[str],
+) -> list[str]:
+    if isinstance(deny_rule, list):
+        pats = [re.escape(w) for w in deny_rule if w]
+        big, allows, problems = (re.compile("|".join(pats), re.IGNORECASE) if pats else None), [], []
+    else:
+        big, allows, problems = deny_rule
+    hits: list[str] = list(problems)
+    if big is None:
+        return hits
+    full_msg = f"{commit_title}\n{commit_message}"
+    m = big.search(full_msg)
+    if m:
+        hits.append(f"commit message contains denied text {m.group(0)!r}")
+    for p in paths:
+        mp = big.search(p)
+        if mp:
+            hits.append(f"path {p!r} contains denied text {mp.group(0)!r}")
+    for p, ln in added_lines:
+        ml = big.search(ln)
+        if ml and not any(ap == p and rx.search(ln) for ap, rx in allows):
+            hits.append(f"added line in {p!r} contains denied text {ml.group(0)!r}")
+    return hits
 
 
 # ---------------------------------------------------------------------------
-# Main carry-over entry point (clean rebase onto `main` ONLY)
+# Write-ahead sync hold + real loam_attention notification
 # ---------------------------------------------------------------------------
 
-def _write_progress(path: Path | None, data: dict[str, Any]) -> None:
-    if path is None:
-        return
+def write_sync_hold(canonical: Path, payload: dict[str, Any]) -> Path:
+    hold = wt.sync_hold_path(canonical)
+    hold.parent.mkdir(parents=True, exist_ok=True)
+    tmp = hold.with_name(f".{hold.name}.{os.getpid()}.tmp")
+    data = (json.dumps({**payload, "updated_at": now_iso()}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(
-            json.dumps({**data, "updated_at": _now_iso()}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, path)
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, hold)
+    try:
+        dfd = os.open(hold.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     except OSError:
         pass
+    return hold
+
+
+def clear_sync_hold_file(canonical: Path) -> bool:
+    hold = wt.sync_hold_path(canonical)
+    if hold.is_file():
+        hold.unlink()
+        return True
+    return False
+
+
+def read_sync_hold(canonical: Path) -> dict[str, Any] | None:
+    hold = wt.sync_hold_path(canonical)
+    if not hold.is_file():
+        return None
+    try:
+        data = json.loads(hold.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {"raw": str(data)}
+    except (OSError, ValueError):
+        return {"code": "unreadable_hold", "message": "hold file present but unreadable"}
+
+
+def _notify_hold(
+    *, canonical: Path, repo_slug: str, pr_number: int, code: str,
+    message: str, merge_sha: str = "", notify_agent: str | None = None,
+) -> str:
+    hold = wt.sync_hold_path(canonical)
+    fact = (
+        f"Loam main sync hold active after PR #{pr_number} ({code}): {message} "
+        f"Inspect with `bin/loam-accept-pr --inspect-hold` before clearing."
+    )
+    detail = "\n".join(x for x in (
+        f"Repository: {repo_slug}", f"PR: #{pr_number}", f"Code: {code}",
+        f"Merge SHA: {merge_sha}" if merge_sha else "", f"Hold file: {hold}", f"Detail: {message}",
+    ) if x)
+    try:
+        import loam_attention  # noqa: PLC0415
+        return loam_attention.tell(
+            fact, by="loam-accept-pr", key=f"sync-hold:{pr_number}:{code}",
+            evidence=str(hold), detail=detail, to=notify_agent,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"failed: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Post-merge inert verification of the single squash commit
+# ---------------------------------------------------------------------------
+
+def _parse_raw_diff_tree_z(raw_bytes: bytes) -> list[dict[str, str]]:
+    tokens = raw_bytes.split(b"\x00")
+    entries: list[dict[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok or not tok.startswith(b":"):
+            i += 1
+            continue
+        meta = tok[1:].decode("utf-8", errors="replace").split()
+        if len(meta) < 5 or i + 1 >= len(tokens):
+            raise ValueError(f"Malformed diff-tree --raw -z record: {tok!r}")
+        entries.append({
+            "old_mode": meta[0], "new_mode": meta[1],
+            "old_blob": meta[2], "new_blob": meta[3],
+            "status": meta[4][:1],
+            "path": tokens[i + 1].decode("utf-8", errors="surrogateescape"),
+        })
+        i += 2
+    return entries
+
+
+def _parse_unified_diff_by_path(diff_text: str) -> dict[str, list[str]]:
+    by_path: dict[str, list[str]] = {}
+    cur: str | None = None
+    in_hunk = False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git a/"):
+            rest = line[len("diff --git "):]
+            cur = None
+            idx = rest.find(" b/")
+            while idx != -1:
+                if rest[2:idx] == rest[idx + 3:]:
+                    cur = rest[2:idx]
+                    break
+                idx = rest.find(" b/", idx + 1)
+            in_hunk = False
+            if cur is not None:
+                by_path.setdefault(cur, [])
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and cur is not None and line.startswith(("+", "-", "\\")):
+            by_path[cur].append(line)
+    return by_path
+
+
+def verify_squashed_merge(
+    *,
+    repo: Path, expected_main: str, merge_sha: str,
+    pr_opener_login: str, repo_owner_login: str,
+    expected_trailers: list[str], expected_manifest: dict[str, Any],
+    gh_commit_author_login: str, deny: list[str],
+) -> tuple[bool, str, str]:
+    rev_list = _inert_git(
+        repo, "rev-list", "--parents", "-n", "5", f"{expected_main}..refs/remotes/origin/{MAIN}"
+    )
+    lines = [ln.strip() for ln in (rev_list.stdout or "").splitlines() if ln.strip()]
+    if len(lines) != 1:
+        return False, "commit_count_mismatch", f"Expected 1 new commit above {expected_main[:10]}, found {len(lines)}."
+    parts = lines[0].split()
+    actual_sha, parents = parts[0].lower(), [p.lower() for p in parts[1:]]
+    if actual_sha != merge_sha.lower():
+        return False, "sha_mismatch", f"origin/{MAIN} landed at {actual_sha[:10]}, expected {merge_sha[:10]}."
+    if parents != [expected_main.lower()]:
+        return False, "parent_mismatch", f"Parents {parents} != [{expected_main[:10]}]."
+
+    show = _inert_git(repo, "show", "--no-patch", "--format=%H%x00%P%x00%an%x00%ae%x00%B", actual_sha)
+    fields = (show.stdout or "").split("\x00", 4)
+    if len(fields) != 5:
+        return False, "commit_parse_failed", f"Could not parse commit {actual_sha[:10]}."
+    _, _, author_name, author_email, commit_body = fields
+    if not author_name.strip() or not author_email.strip():
+        return False, "author_missing", f"Commit {actual_sha[:10]} missing author name or email."
+    if gh_commit_author_login.strip().lower() != pr_opener_login.strip().lower():
+        return False, "author_mismatch", f"Author `{gh_commit_author_login}` != PR opener `{pr_opener_login}`."
+    if (
+        repo_owner_login
+        and pr_opener_login.strip().lower() != repo_owner_login.strip().lower()
+        and pr_terms.is_noreply_for(author_email, repo_owner_login)
+    ):
+        return False, "author_rewritten_to_owner", f"Author email `{author_email}` rewritten to owner `{repo_owner_login}`."
+
+    actual_trailers = {" ".join(t.strip().split()).lower() for t in pr_terms.trailer_lines(commit_body)}
+    for exp_t in expected_trailers:
+        if " ".join(exp_t.strip().split()).lower() not in actual_trailers:
+            return False, "trailer_missing", f"Merged commit missing verified trailer `{exp_t}`."
+
+    raw_proc = subprocess.run(
+        ["git", "-C", str(repo), *_INERT_GIT_CONFIG_ARGS, "diff-tree", "-r", "--no-renames",
+         "--no-ext-diff", "--no-textconv", "--raw", "-z", expected_main, actual_sha],
+        capture_output=True, check=True, timeout=INERT_GIT_TIMEOUT_S, env=_inert_git_env(allow_protocol=""),
+    )
+    actual_by_path: dict[str, dict[str, str]] = {}
+    for ent in _parse_raw_diff_tree_z(raw_proc.stdout):
+        p = ent["path"]
+        if is_github_path(p) or is_gitattributes_path(p):
+            return False, "forbidden_path_merged", f"Merged commit touched forbidden path `{p}`."
+        if any(m != "000000" and m not in ALLOWED_FILE_MODES for m in (ent["old_mode"], ent["new_mode"])):
+            return False, "forbidden_mode_merged", f"Merged commit has forbidden mode on `{p}`."
+        actual_by_path[p] = ent
+
+    expected_paths = set(expected_manifest.get("all_paths") or set())
+    actual_paths = set(actual_by_path.keys())
+    if actual_paths != expected_paths:
+        return (
+            False, "diff_paths_mismatch",
+            f"Merged paths diverged from served diff (extra={sorted(actual_paths - expected_paths)[:5]}, "
+            f"missing={sorted(expected_paths - actual_paths)[:5]}).",
+        )
+
+    diff_proc = _inert_git(
+        repo, "diff-tree", "-r", "--no-renames", "--no-ext-diff", "--no-textconv",
+        "-p", "-U3", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", expected_main, actual_sha,
+    )
+    actual_ops_by_path = _parse_unified_diff_by_path(diff_proc.stdout or "")
+
+    for p in (expected_manifest.get("deleted") or set()):
+        ent = actual_by_path[p]
+        if ent["new_mode"] != "000000" or ent["status"] != "D":
+            return False, "diff_content_mismatch", f"Expected `{p}` deleted, got `{ent['status']}`."
+
+    for p, exp in (expected_manifest.get("added_or_mod") or {}).items():
+        ent = actual_by_path[p]
+        if ent["new_mode"] != exp["head_mode"]:
+            return False, "diff_mode_mismatch", f"Mode mismatch on `{p}`: `{ent['new_mode']}` != `{exp['head_mode']}`."
+        unchanged_on_main = (
+            ent["old_blob"] == exp["base_blob"]
+            or (exp["status"] == "added" and ent["old_mode"] == "000000")
+            or (exp["status"] == "renamed" and ent["old_mode"] == "000000" and bool(exp["head_blob"]))
+        )
+        if unchanged_on_main:
+            if ent["new_blob"].lower() != exp["head_blob"].lower():
+                return False, "diff_blob_mismatch", f"Blob mismatch on `{p}`: `{ent['new_blob'][:12]}` != `{exp['head_blob'][:12]}`."
+        elif actual_ops_by_path.get(p) != (exp.get("patch_ops") or []):
+            return False, "diff_hunk_mismatch", f"3-way merged diff on `{p}` diverged from served patch."
+
+    # Scan every added line directly from diff output + NUL-delimited paths + commit message.
+    added_lines: list[tuple[str, str]] = []
+    cur_p, in_hunk = "<diff>", False
+    for raw_ln in (diff_proc.stdout or "").splitlines():
+        if raw_ln.startswith("diff --git "):
+            cur_p, in_hunk = raw_ln[11:], False
+        elif raw_ln.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and raw_ln.startswith("+"):
+            added_lines.append((cur_p, raw_ln[1:]))
+    subj = commit_body.splitlines()[0] if commit_body else ""
+    rest = "\n".join(commit_body.splitlines()[1:]) if commit_body else ""
+    deny_hits = _scan_text_against_deny(
+        commit_title=subj, commit_message=rest,
+        paths=sorted(actual_paths), added_lines=added_lines, deny_rule=deny,
+    )
+    if deny_hits:
+        return False, "push_deny", "; ".join(deny_hits[:5])
+    return True, "ok", ""
+
+
+# ---------------------------------------------------------------------------
+# Main carry-over orchestrator
+# ---------------------------------------------------------------------------
+
+def _default_repo_slug(canonical: Path) -> str:
+    url = _inert_git(canonical, "remote", "get-url", "origin", check=False).stdout.strip()
+    m = re.search(r"github\.com[:/]([^/]+/[^/\s]+?)(?:\.git)?$", url)
+    return m.group(1) if m else "loamhq/loam"
+
+
+def _read_mergeable_pr(
+    repo_slug: str, pr_number: int, *, gh_api_fn: Callable[..., tuple[int, Any, str]] = _gh_api
+) -> dict[str, Any]:
+    pr: dict[str, Any] = {}
+    for attempt in range(MERGEABLE_POLL_ATTEMPTS):
+        st, data, err = gh_api_fn(f"repos/{repo_slug}/pulls/{pr_number}")
+        if st < 200 or st >= 300 or not isinstance(data, dict):
+            raise RuntimeError(f"Could not read PR #{pr_number} (HTTP {st}): {err or data}")
+        pr = data
+        if pr.get("state") != "open" or pr.get("mergeable") is not None:
+            return pr
+        if attempt + 1 < MERGEABLE_POLL_ATTEMPTS:
+            time.sleep(MERGEABLE_POLL_SLEEP_S)
+    return pr
 
 
 def carry_over_pr(
     pr_number: int,
     *,
     expected_head_sha: str,
-    expected_base_ref: str = REQUIRED_BASE_REF,
-    repo_slug: str = DEFAULT_REPO,
+    expected_base: str = MAIN,
+    expected_diff_sha256: str = "",
     project_name: str = "Loam",
-    thanks_comment: str = "",
-    status_file: Path | None = None,
-    require_github_check: bool = True,
+    repo_slug: str = "",
+    thanks_message: str = "",
+    notify_agent: str | None = None,
     config_path: Path | None = None,
-    gh_api: Callable[..., tuple[int, Any]] = _gh_api,
-    test_runner: Callable[..., tuple[bool | None, str | None, str]] | None = None,
-    test_command_override: str | None = None,
-    use_cgroup: bool = True,
-    before_merge_hook: Callable[[], None] | None = None,
+    canonical_override: Path | None = None,
+    live_lock_override: Path | None = None,
+    required_checks: tuple[str, ...] = DEFAULT_REQUIRED_CHECKS,
+    gh_api_fn: Callable[..., tuple[int, Any, str]] = _gh_api,
+    gh_paginated_fn: Callable[..., tuple[list[dict[str, Any]], bool]] = _gh_api_paginated,
+    fetch_tree_fn: Callable[[str, str], tuple[dict[str, dict[str, str]], bool]] | None = None,
+    notify_hold_fn: Callable[..., str] | None = None,
+    deny_override: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Test and rebase-merge a clean outside PR onto `main`, keeping contributor authorship.
+    def _fail(code: str, msg: str, *, state: str = "failed", **extra: Any) -> dict[str, Any]:
+        return {"ok": False, "state": state, "code": code, "message": msg, **extra}
 
-    Never launches an engineer job, never writes a grant file, and never pushes
-    a foreign-authored commit from this box. Conflicting PRs and PRs with merge
-    commits return `state="needs_update"` before any PR code runs.
-    """
-    def progress(state: str, message: str, **extra: Any) -> dict[str, Any]:
-        payload = {"state": state, "message": message, **extra}
-        _write_progress(status_file, payload)
-        return payload
-
-    # 1. Off switch check (first gate — zero env override).
     if not accept_enabled(config_path=config_path):
-        return progress(
-            "failed",
+        return _fail(
+            "accept_disabled",
             "Accepting outside contributions is not switched on yet "
             "(set `feedback.accept_enabled = true` in `/etc/loam/loam.toml` to enable).",
-            ok=False,
-            code="accept_disabled",
         )
-
-    # 2. Validate inputs and project (refuse PR-landing projects — Finding 13).
-    expected_head_sha = (expected_head_sha or "").strip().lower()
+    expected_head_sha = str(expected_head_sha or "").strip().lower()
     if not SHA_RE.fullmatch(expected_head_sha):
-        return progress(
-            "failed",
-            "A 40-character --head-sha (the exact PR head that was read) is required.",
-            ok=False,
-            code="missing_head_sha",
-        )
-    if expected_base_ref != REQUIRED_BASE_REF:
-        return progress(
-            "failed",
-            f"Only pull requests targeting '{REQUIRED_BASE_REF}' can be accepted.",
-            ok=False,
-            code="base_not_main",
-        )
-    try:
+        return _fail("invalid_head_sha", "A 40-character expected head SHA is required.")
+    if str(expected_base or "").strip() != MAIN:
+        return _fail("base_not_main", f"Only pull requests targeting `{MAIN}` can be accepted.")
+
+    if canonical_override is not None:
+        canonical = canonical_override
+        live_lock_name = str(live_lock_override or f"pr-accept-test-{os.getpid()}")
+    else:
         project = eng.resolve_project(project_name)
+        if project is None:
+            return _fail("project_unknown", f"Unknown project {project_name!r}.")
+        if project.pull_request:
+            return _fail("project_unsupported", f"Project {project_name!r} uses pull-request landings; direct carry-over refused.")
+        canonical = project.root
+        live_lock_name = str(live_lock_override or project.live_lock)
+
+    repo_slug = repo_slug or _default_repo_slug(canonical)
+    repo_owner_login = repo_slug.split("/", 1)[0] if "/" in repo_slug else ""
+
+    existing_hold = read_sync_hold(canonical)
+    if existing_hold is not None:
+        return _fail("sync_hold_active", f"Canonical {MAIN} sync hold is active; inspect and clear before accepting.", hold=existing_hold)
+
+    # 1. Pure GitHub API pre-flight (zero local git on contributor objects)
+    try:
+        pr = _read_mergeable_pr(repo_slug, pr_number, gh_api_fn=gh_api_fn)
     except Exception as exc:  # noqa: BLE001
-        return progress("failed", f"Unknown project {project_name!r}: {exc}", ok=False, code="unknown_project")
-    if project.pull_request:
-        return progress(
-            "failed",
-            f"Project {project.name!r} lands via pull requests and is not supported for direct carry-over.",
-            ok=False,
-            code="project_unsupported",
-        )
-    canonical = wt.canonical(project)
+        return _fail("pr_fetch_failed", str(exc))
 
-    # 3. Verify maintainer GitHub auth + live PR state (base == main, head == expected_head_sha).
+    if pr.get("state") != "open":
+        return _fail("not_open", f"Pull request #{pr_number} is no longer open ({pr.get('state')}).")
+    if pr.get("draft"):
+        return _fail("draft", f"Pull request #{pr_number} is still a draft.")
+    if pr.get("merged"):
+        return _fail("already_merged", f"Pull request #{pr_number} is already merged.")
+
+    base_info = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+    head_info = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    base_ref = str(base_info.get("ref") or "")
+    base_sha = str(base_info.get("sha") or "").lower()
+    base_repo = str(((base_info.get("repo") or {}).get("full_name")) or repo_slug)
+    head_sha = str(head_info.get("sha") or "").lower()
+    head_repo = str(((head_info.get("repo") or {}).get("full_name")) or "")
+
+    if base_ref != MAIN or base_repo.lower() != repo_slug.lower():
+        return _fail("base_not_main", f"PR #{pr_number} targets `{base_repo}:{base_ref}`, not `{repo_slug}:{MAIN}`.")
+    if head_sha != expected_head_sha:
+        return _fail("head_moved", f"PR #{pr_number} moved (expected {expected_head_sha[:10]}, now {head_sha[:10]}).")
+
+    user_info = pr.get("user") if isinstance(pr.get("user"), dict) else {}
+    opener_login, opener_type = str(user_info.get("login") or "").strip(), str(user_info.get("type") or "").strip()
+    if not opener_login or opener_type != "User" or opener_login.lower().endswith("[bot]"):
+        return _fail("unsupported_author", f"PR #{pr_number} opener `{opener_login or '?'}` cannot be attributed via squash merge.")
+
+    if pr.get("mergeable") is False or str(pr.get("mergeable_state") or "").lower() == "dirty":
+        return _fail("conflict", "Loam changed in the same place. Send this pull request back to its author to update.", state="needs_update")
+
+    tree_reader = fetch_tree_fn or _fetch_tree_map
     try:
-        progress("checking", f"Checking pull request #{pr_number} and terms…")
-        verify_gh_user(gh_api=gh_api)
-        pr = fetch_pr_state(repo_slug, pr_number, gh_api=gh_api)
-        head_sha, _base_sha = verify_pr_target_and_head(
-            pr,
-            repo_slug=repo_slug,
-            pr_number=pr_number,
-            expected_head_sha=expected_head_sha,
-            expected_base_ref=expected_base_ref,
-            phase="before_accept",
-        )
-        if require_github_check:
-            gh_check = _check_github_terms_gate(repo_slug, head_sha, gh_api=gh_api)
-            if not gh_check["ok"]:
-                raise CarryOverError("terms_check_not_passed", gh_check["detail"])
-    except CarryOverError as exc:
-        return progress(exc.state, exc.message, ok=False, code=exc.code, **exc.extra)
+        files, files_trunc = gh_paginated_fn(f"repos/{repo_slug}/pulls/{pr_number}/files")
+        if files_trunc:
+            return _fail("too_large", f"PR #{pr_number} file list truncated — too large to accept here.")
+        head_tree, h_trunc = tree_reader(repo_slug, head_sha)
+        base_tree, b_trunc = tree_reader(repo_slug, base_sha)
+        if h_trunc or b_trunc:
+            return _fail("tree_truncated", "GitHub git tree response truncated — refusing fail-closed.")
+        gh_commits, c_trunc = gh_paginated_fn(f"repos/{repo_slug}/pulls/{pr_number}/commits")
+        if c_trunc:
+            return _fail("too_large", f"PR #{pr_number} commit list truncated — too large to accept here.")
+        check_runs, cr_trunc = gh_paginated_fn(f"repos/{repo_slug}/commits/{head_sha}/check-runs", list_key="check_runs")
+        wf_runs, wf_trunc = gh_paginated_fn(f"repos/{repo_slug}/actions/runs?head_sha={head_sha}&event=pull_request", list_key="workflow_runs")
+        if cr_trunc or wf_trunc:
+            return _fail("checks_truncated", "GitHub checks response truncated — refusing fail-closed.")
+    except Exception as exc:  # noqa: BLE001
+        return _fail("github_inspect_failed", str(exc))
 
-    pr_user = str(((pr.get("user") or {}).get("login")) or "")
-    pr_assoc = str(pr.get("author_association") or "")
-    head_repo = str((((pr.get("head") or {}).get("repo") or {}).get("full_name")) or "")
+    ok_files, f_code, f_msg, expected_manifest = check_pr_files_and_modes(files, head_tree, base_tree)
+    if not ok_files:
+        return _fail(f_code, f_msg)
+    if expected_diff_sha256 and expected_manifest["diff_sha256"] != expected_diff_sha256.strip().lower():
+        return _fail("diff_manifest_mismatch", f"Live PR #{pr_number} diff does not match served review diff.")
 
-    # 4. Require canonical main == origin/main under live_lock (capture main_tested).
-    with loam_lock.live(project.live_lock, f"pr-accept-{pr_number}"):
-        ok_sync, main_or_code, sync_detail = require_exact_origin_main(canonical)
-        if not ok_sync:
-            return progress("failed", sync_detail, ok=False, code=main_or_code)
-        main_tested = main_or_code
+    ok_checks, c_code, c_msg = verify_github_checks(check_runs, wf_runs, required_checks=required_checks)
+    if not ok_checks:
+        return _fail(c_code, c_msg)
 
-    # 5. Ephemeral scratch clone: fetch PR head, verify linear history, DCO+CLA,
-    #    cherry-pick cleanly onto main_tested, check pushDeny, capture exact tree + commits.
-    scratch_root = Path(tempfile.mkdtemp(prefix=f"loam-accept-pr{pr_number}-"))
-    try:
-        scratch = scratch_root / "repo"
-        progress("rebasing", f"Checking whether #{pr_number} applies cleanly to main…")
-        clone_proc = subprocess.run(
-            ["git", *_SAFE_GIT_FLAGS, "clone", "--quiet", "--shared", str(canonical), str(scratch)],
-            capture_output=True, text=True, check=False, timeout=120,
-        )
-        if clone_proc.returncode != 0:
-            return progress(
-                "failed",
-                f"Could not create scratch clone: {clone_proc.stderr.strip()[:300]}",
-                ok=False,
-                code="clone_failed",
-            )
-        _safe_git(scratch, "checkout", "--quiet", "-B", "accept-work", main_tested)
-        origin_url = _safe_git(canonical, "remote", "get-url", "origin", check=False).stdout.strip()
-        if not origin_url:
-            return progress("failed", "Canonical repository has no origin URL.", ok=False, code="no_remote")
-        pr_ref = f"refs/loam/pr-{pr_number}"
-        fetch_pr = _safe_git(
-            scratch, "fetch", "--quiet", "--no-tags", origin_url,
-            f"+refs/pull/{pr_number}/head:{pr_ref}", check=False, timeout=180,
-        )
-        if fetch_pr.returncode != 0:
-            return progress(
-                "failed",
-                f"Could not fetch pull request #{pr_number}: {fetch_pr.stderr.strip()[:300]}",
-                ok=False,
-                code="fetch_pr_failed",
-            )
-        fetched_head = (wt.rev(scratch, pr_ref) or "").lower()
-        if fetched_head != head_sha:
-            return progress(
-                "failed",
-                f"Pull request #{pr_number} moved to {fetched_head[:10]} while fetching "
-                f"(expected {head_sha[:10]}). Re-read the updated pull request before accepting.",
-                ok=False,
-                code="head_moved",
-            )
+    cla_show = _inert_git(canonical, "show", f"refs/heads/{MAIN}:CLA.md", check=False)
+    ok_terms, t_code, t_msg, commit_title, commit_message, expected_trailers = verify_pr_commits_and_compose_message(
+        pr_number=pr_number, pr_title=str(pr.get("title") or ""), opener_login=opener_login,
+        pr_author_association=str(pr.get("author_association") or ""),
+        base_repo=base_repo, head_repo=head_repo, gh_commits=gh_commits,
+        cla_text=cla_show.stdout if cla_show.returncode == 0 else None,
+    )
+    if not ok_terms:
+        return _fail(t_code, t_msg)
 
-        mb_proc = _safe_git(scratch, "merge-base", main_tested, pr_ref, check=False)
-        if mb_proc.returncode != 0 or not mb_proc.stdout.strip():
-            return progress(
-                "needs_update",
-                "Needs updating — this pull request has no common history with main.",
-                ok=False,
-                code="no_merge_base",
-            )
-        merge_base = mb_proc.stdout.strip().lower()
+    deny_rule = _load_deny_patterns(canonical, deny_override)
+    pre_paths = [p for f in files for p in (str(f.get("filename") or ""), str(f.get("previous_filename") or "")) if p]
+    pre_added = [(str(f.get("filename") or ""), ln[1:]) for f in files for ln in _extract_patch_ops(str(f.get("patch") or "")) if ln.startswith("+")]
+    pre_deny = _scan_text_against_deny(commit_title=commit_title, commit_message=commit_message, paths=pre_paths, added_lines=pre_added, deny_rule=deny_rule)
+    if pre_deny:
+        return _fail("push_deny", "; ".join(pre_deny[:5]))
+
+    # 2. Under live_lock: align main, re-read PR, re-check off-switch, write-ahead hold, merge
+    notify_fn = notify_hold_fn or _notify_hold
+    with loam_lock.live(live_lock_name, f"accept-pr:{pr_number}"):
+        if read_sync_hold(canonical) is not None:
+            return _fail("sync_hold_active", "Canonical sync hold became active while waiting for lock.")
+        try:
+            _fetch_origin_main(canonical)
+        except Exception as exc:  # noqa: BLE001
+            return _fail("fetch_main_failed", str(exc))
+
+        local_main = _inert_rev(canonical, f"refs/heads/{MAIN}")
+        origin_main = _inert_rev(canonical, f"refs/remotes/origin/{MAIN}")
+        if not local_main or not origin_main:
+            return _fail("main_ref_missing", f"Could not resolve local or origin {MAIN}.")
+        if local_main != origin_main:
+            anc = _inert_git(canonical, "merge-base", "--is-ancestor", local_main, origin_main, check=False)
+            if anc.returncode != 0:
+                return _fail("local_main_ahead", f"Local {MAIN} ({local_main[:10]}) has unpushed commits not on origin/{MAIN}.")
+            ff_pre = _inert_git(canonical, "merge", "--ff-only", f"refs/remotes/origin/{MAIN}", check=False)
+            if ff_pre.returncode != 0 or _inert_rev(canonical, f"refs/heads/{MAIN}") != origin_main:
+                return _fail("local_main_sync_failed", f"Could not align local {MAIN} with origin/{MAIN}.")
+        expected_main = origin_main
 
         try:
-            pr_shas = _enumerate_linear_commits(scratch, merge_base, pr_ref)
-        except CarryOverError as exc:
-            return progress(exc.state, exc.message, ok=False, code=exc.code)
-        if not pr_shas:
-            return progress(
-                "failed",
-                f"Pull request #{pr_number} has no commits ahead of main.",
-                ok=False,
-                code="empty_pr",
-            )
+            lst, lpr, lerr = gh_api_fn(f"repos/{repo_slug}/pulls/{pr_number}")
+            if lst < 200 or lst >= 300 or not isinstance(lpr, dict):
+                return _fail("pr_recheck_failed", f"Pre-merge PR recheck failed (HTTP {lst}): {lerr}")
+        except Exception as exc:  # noqa: BLE001
+            return _fail("pr_recheck_failed", str(exc))
 
-        # Self-verify DCO + CLA-1.0 locally against main_tested:CLA.md (NUL-safe).
-        cla_meta = pr_terms._read_base_cla_metadata(scratch, main_tested)  # noqa: SLF001
-        raw_commits = pr_terms._git_log_commits(scratch, merge_base, pr_ref)  # noqa: SLF001
-        if len(raw_commits) != len(pr_shas):
-            return progress(
-                "failed",
-                "Commit enumeration mismatch while verifying sign-off and CLA.",
-                ok=False,
-                code="commit_parse_mismatch",
-            )
-        terms_res = pr_terms.check_commits(
-            raw_commits,
-            pr_user=pr_user,
-            pr_author_association=pr_assoc,
-            base_repo=repo_slug,
-            head_repo=head_repo,
-            expected_version=str(cla_meta.get("version") or pr_terms.CLA_VERSION),
-            owner_login=cla_meta.get("owner_login"),
-        )
-        if not terms_res.get("ok"):
-            return progress(
-                "failed",
-                "Sign-off or contributor agreement check did not pass on every commit.",
-                ok=False,
-                code="terms_check_not_passed",
-                detail=pr_terms.format_failure(terms_res)[:600],
-            )
+        if lpr.get("state") != "open" or lpr.get("draft") or lpr.get("merged"):
+            return _fail("pr_changed_before_merge", f"PR #{pr_number} is no longer open/ready.")
+        lb = lpr.get("base") if isinstance(lpr.get("base"), dict) else {}
+        lh = lpr.get("head") if isinstance(lpr.get("head"), dict) else {}
+        if str(lb.get("ref") or "") != MAIN or str(((lb.get("repo") or {}).get("full_name")) or repo_slug).lower() != repo_slug.lower():
+            return _fail("base_moved", f"PR #{pr_number} base moved to `{lb.get('ref')}` before merge.")
+        if str(lh.get("sha") or "").lower() != expected_head_sha:
+            return _fail("head_moved", f"PR #{pr_number} head moved before merge.")
+        if lpr.get("mergeable") is False or str(lpr.get("mergeable_state") or "").lower() == "dirty":
+            return _fail("conflict", "Loam changed in the same place. Send this pull request back to its author to update.", state="needs_update")
 
-        # Cherry-pick each commit onto main_tested; refuse conflicts cleanly (ZERO PR code runs).
-        owner_name, owner_email = wt.identity(canonical)
-        cp_env = {
-            "GIT_COMMITTER_NAME": owner_name or "Loam Maintainer",
-            "GIT_COMMITTER_EMAIL": owner_email or "maintainer@loam.invalid",
-        }
-        for csha in pr_shas:
-            cp = _safe_git(
-                scratch, "cherry-pick", "--keep-redundant-commits", csha,
-                check=False, env=cp_env, timeout=120,
-            )
-            if cp.returncode != 0:
-                _safe_git(scratch, "cherry-pick", "--abort", check=False)
-                return progress(
-                    "needs_update",
-                    "Needs updating before it can be added — Loam changed in the same place.",
-                    ok=False,
-                    code="conflict",
-                )
-
-        rebased_head = (wt.rev(scratch, "HEAD") or "").lower()
-        rebased_shas = _enumerate_linear_commits(scratch, main_tested, rebased_head)
-        if len(rebased_shas) != len(pr_shas):
-            return progress(
-                "needs_update",
-                "Needs updating — rebasing onto main changed the commit count.",
-                ok=False,
-                code="rebase_mismatch",
-            )
-
-        # Scan every rebased commit against `loam.pushDeny` BEFORE running tests.
-        deny_problems = check_commits_against_push_deny(canonical, scratch, rebased_shas)
-        if deny_problems:
-            return progress(
-                "failed",
-                "Refused by pushDeny: " + "; ".join(deny_problems[:5]),
-                ok=False,
-                code="push_deny",
-                problems=deny_problems,
-            )
-
-        expected_tree = _tree_sha(scratch, "HEAD")
-        expected_commits = [commit_fingerprint(scratch, s) for s in rebased_shas]
-
-        # Validate exact tree exportability (refuses submodules / escaping symlinks BEFORE running tests).
-        # 6. Run full test suite in the airtight allowlist seal (OUTSIDE live_lock).
-        progress("testing", f"Running full tests on #{pr_number} inside the sealed sandbox…")
-        runner = test_runner or run_untrusted_tests
-        try:
-            if test_runner is not None:
-                passed, cmd_used, out_tail = runner(
-                    project, scratch, expected_tree=expected_tree,
-                    command=test_command_override, use_cgroup=use_cgroup,
-                )
-            else:
-                passed, cmd_used, out_tail = run_untrusted_tests(
-                    project, scratch, expected_tree=expected_tree,
-                    command=test_command_override, use_cgroup=use_cgroup,
-                )
-        except CarryOverError as exc:
-            return progress(exc.state, exc.message, ok=False, code=exc.code, **exc.extra)
-
-        if passed is not True:
-            return progress(
-                "failed",
-                f"Tests failed on #{pr_number}; nothing was merged.",
-                ok=False,
-                code="tests_failed" if passed is False else "no_tests",
-                test_command=cmd_used,
-                test_tail=(out_tail or "")[-1200:],
-            )
-
-        # Optional test-only hook to simulate mid-flight mutations (off switch, force-push, base retarget).
-        if before_merge_hook is not None:
-            before_merge_hook()
-
-        # 7. Re-check off switch BEFORE acquiring lock and again INSIDE lock right before merge.
+        # Final off-switch check IMMEDIATELY before writing hold & calling GitHub merge.
         if not accept_enabled(config_path=config_path):
-            return progress(
-                "failed",
-                "Accepting was switched off while tests were running; nothing merged.",
-                ok=False,
-                code="accept_disabled",
-            )
+            return _fail("accept_disabled", "Accepting outside contributions was switched off before merge; nothing merged.")
 
-        # 8. Under live_lock: re-check off switch, exact main, live PR base+head, merge on GitHub,
-        #    fetch origin/main, verify exact tree + every commit, then fast-forward local main.
-        progress("merging", f"Re-checking #{pr_number} and merging on GitHub…")
-        with loam_lock.live(project.live_lock, f"pr-accept-{pr_number}"):
-            if not accept_enabled(config_path=config_path):
-                return progress(
-                    "failed",
-                    "Accepting was switched off before merge; nothing merged.",
-                    ok=False,
-                    code="accept_disabled",
-                )
-            ok_still, still_code, still_detail = require_exact_origin_main(
-                canonical, expected_sha=main_tested, allow_fast_forward=False,
-            )
-            if not ok_still:
-                return progress("failed", still_detail, ok=False, code=still_code)
+        hold_base: dict[str, Any] = {
+            "state": "merge_in_flight", "code": "merge_in_flight",
+            "repo": repo_slug, "pr_number": pr_number,
+            "expected_head_sha": expected_head_sha, "expected_main_sha": expected_main,
+            "expected_opener": opener_login, "created_at": now_iso(),
+            "message": f"PR #{pr_number} squash merge in flight; inspect origin/{MAIN} vs local {MAIN} before clearing.",
+        }
+        try:
+            write_sync_hold(canonical, hold_base)
+        except OSError as exc:
+            return _fail("hold_write_failed", f"Could not write pre-merge sync hold ({exc}); merge was NOT called.")
 
+        def _hold_and_fail(hold_state: str, code: str, msg: str, *, merge_sha: str = "", merged: bool = False) -> dict[str, Any]:
+            rec = {**hold_base, "state": hold_state, "code": code, "message": msg}
+            if merge_sha:
+                rec["merge_sha"] = merge_sha
             try:
-                pr_live = fetch_pr_state(repo_slug, pr_number, gh_api=gh_api)
-                verify_pr_target_and_head(
-                    pr_live,
-                    repo_slug=repo_slug,
-                    pr_number=pr_number,
-                    expected_head_sha=head_sha,
-                    expected_base_ref=expected_base_ref,
-                    phase="before_merge",
-                )
-            except CarryOverError as exc:
-                return progress(exc.state, exc.message, ok=False, code=exc.code, **exc.extra)
-
-            gh_res = github_rebase_merge(repo_slug, pr_number, head_sha, gh_api=gh_api)
-            if not gh_res.get("ok"):
-                return progress(
-                    "failed",
-                    str(gh_res.get("detail") or "GitHub rebase-merge failed."),
-                    ok=False,
-                    code=str(gh_res.get("code") or "gh_merge_failed"),
-                    merged_on_github=False,
-                )
-
-            # Fetch origin/main and verify exact tree + every commit BEFORE moving local main.
-            fetch_after = _safe_git(canonical, "fetch", "--quiet", "origin", wt.MAIN, check=False, timeout=120)
-            if fetch_after.returncode != 0:
-                msg = (
-                    f"Pull request #{pr_number} merged on GitHub, but fetching origin/main failed: "
-                    f"{(fetch_after.stderr or fetch_after.stdout).strip()[:250]}. Local main was not moved."
-                )
-                write_sync_hold(canonical, {
-                    "pr_number": pr_number, "code": "merged_sync_failed", "message": msg,
-                    "main_tested": main_tested, "expected_tree": expected_tree,
-                })
-                return progress(
-                    "not_landed", msg, ok=False, code="merged_sync_failed",
-                    merged_on_github=True, sha=gh_res.get("sha"), tree_matched=False,
-                )
-
-            origin_after = (wt.rev(canonical, f"origin/{wt.MAIN}") or "").lower()
-            problems = verify_merged_commits(
-                canonical,
-                main_tested,
-                origin_after,
-                expected_commits,
-                expected_tree=expected_tree,
-                deny_repo=canonical,
+                write_sync_hold(canonical, rec)
+            except OSError:
+                pass
+            told = notify_fn(
+                canonical=canonical, repo_slug=repo_slug, pr_number=pr_number,
+                code=code, message=msg, merge_sha=merge_sha, notify_agent=notify_agent,
             )
-            if problems:
-                actual_tree = _tree_sha(canonical, f"origin/{wt.MAIN}")
-                code = "tree_mismatch" if actual_tree != expected_tree else "commit_mismatch"
-                msg = (
-                    f"Pull request #{pr_number} merged on GitHub ({origin_after[:10]}), but post-merge "
-                    f"verification failed ({'; '.join(problems[:3])}). Local main was NOT moved and "
-                    f"subsequent landings are held until a person clears `.git/loam-sync-hold.json`."
-                )
-                write_sync_hold(canonical, {
-                    "pr_number": pr_number, "code": code, "message": msg,
-                    "main_tested": main_tested, "origin_sha": origin_after,
-                    "expected_tree": expected_tree, "actual_tree": actual_tree,
-                    "problems": problems,
-                })
-                return progress(
-                    "not_landed", msg, ok=False, code=code,
-                    merged_on_github=True, sha=origin_after,
-                    tree_matched=(actual_tree == expected_tree),
-                    problems=problems,
-                )
+            return _fail(code, msg, state="merged_sync_failed", sha=merge_sha or None,
+                         merged_on_github=merged, hold_written=True, told=told)
 
-            ff_after = _safe_git(canonical, "merge", "--ff-only", origin_after, check=False)
-            if ff_after.returncode != 0:
-                msg = (
-                    f"Pull request #{pr_number} merged on GitHub ({origin_after[:10]}), but local "
-                    f"fast-forward failed: {ff_after.stderr.strip()[:250]}. Local main was not moved "
-                    f"and subsequent landings are held until a person clears `.git/loam-sync-hold.json`."
-                )
-                write_sync_hold(canonical, {
-                    "pr_number": pr_number, "code": "merged_sync_failed", "message": msg,
-                    "main_tested": main_tested, "origin_sha": origin_after,
-                    "expected_tree": expected_tree,
-                })
-                return progress(
-                    "not_landed", msg, ok=False, code="merged_sync_failed",
-                    merged_on_github=True, sha=origin_after, tree_matched=True,
-                )
+        try:
+            m_st, m_data, m_err = gh_api_fn(
+                f"repos/{repo_slug}/pulls/{pr_number}/merge",
+                method="PUT",
+                payload={"sha": expected_head_sha, "merge_method": "squash",
+                         "commit_title": commit_title, "commit_message": commit_message},
+            )
+        except BaseException as exc:
+            return _hold_and_fail("merge_uncertain", "merge_call_uncertain",
+                                  f"GitHub merge call for PR #{pr_number} did not return cleanly ({type(exc).__name__}: {exc}).")
 
-        # 9. Post optional thanks comment as owner (outside lock).
-        comment_res = (
-            post_pr_comment(repo_slug, pr_number, thanks_comment, gh_api=gh_api)
-            if thanks_comment.strip()
-            else {"posted": False, "reason": "none requested"}
-        )
-        authors = sorted({f"{c['author_name']} <{c['author_email']}>" for c in expected_commits})
-        return progress(
-            "landed",
-            "In Loam — going out with the next release.",
-            ok=True,
-            pr_number=pr_number,
-            sha=origin_after,
-            head_sha=head_sha,
-            tree_matched=True,
-            commits_verified=True,
-            merge_method="rebase",
-            merged_on_github=True,
-            comment=comment_res,
-            authors=authors,
-        )
-    finally:
-        shutil.rmtree(scratch_root, ignore_errors=True)
+        if m_st < 200 or m_st >= 300 or not isinstance(m_data, dict) or not m_data.get("merged"):
+            gh_msg = (str(m_data.get("message") or "") if isinstance(m_data, dict) else "") or m_err or f"HTTP {m_st}"
+            safe_to_clear = False
+            if m_st in (405, 409, 422):
+                try:
+                    cst, cpr, _ = gh_api_fn(f"repos/{repo_slug}/pulls/{pr_number}")
+                    rst, rref, _ = gh_api_fn(f"repos/{repo_slug}/git/ref/heads/{MAIN}")
+                    rmain = str(((rref or {}).get("object") or {}).get("sha") or "").lower()
+                    safe_to_clear = (200 <= cst < 300 and isinstance(cpr, dict) and cpr.get("merged") is False
+                                     and 200 <= rst < 300 and rmain == expected_main)
+                except Exception:  # noqa: BLE001
+                    safe_to_clear = False
+            if safe_to_clear:
+                clear_sync_hold_file(canonical)
+                low = gh_msg.lower()
+                if m_st == 409 or "head branch was modified" in low or "sha" in low:
+                    return _fail("head_moved", f"GitHub refused merge because PR #{pr_number} moved: {gh_msg}")
+                if m_st == 405 or "not mergeable" in low or "conflict" in low:
+                    return _fail("conflict", "Loam changed in the same place. Send this pull request back to its author to update.", state="needs_update")
+                return _fail("merge_refused", f"GitHub refused merge for PR #{pr_number}: {gh_msg}")
+            return _hold_and_fail("merge_uncertain", "merge_call_uncertain",
+                                  f"GitHub merge for PR #{pr_number} returned HTTP {m_st} ({gh_msg}) and could not be proven unmerged.")
+
+        merge_sha = str(m_data.get("sha") or "").strip().lower()
+        if not SHA_RE.fullmatch(merge_sha):
+            return _hold_and_fail("verification_failed", "invalid_merge_sha",
+                                  f"GitHub reported PR #{pr_number} merged without valid SHA ({merge_sha!r}).", merged=True)
+
+        # 3. Post-merge verification & fast-forward (any failure keeps hold standing)
+        try:
+            _fetch_origin_main(canonical)
+            cst, gh_commit, cerr = gh_api_fn(f"repos/{repo_slug}/commits/{merge_sha}")
+            if cst < 200 or cst >= 300 or not isinstance(gh_commit, dict):
+                raise RuntimeError(f"Could not read merged commit {merge_sha[:10]} from GitHub (HTTP {cst}): {cerr}")
+            gh_author_login = str(((gh_commit.get("author") or {}).get("login")) or "")
+            ok_v, v_code, v_msg = verify_squashed_merge(
+                repo=canonical, expected_main=expected_main, merge_sha=merge_sha,
+                pr_opener_login=opener_login, repo_owner_login=repo_owner_login,
+                expected_trailers=expected_trailers, expected_manifest=expected_manifest,
+                gh_commit_author_login=gh_author_login, deny=deny_rule,
+            )
+            if not ok_v:
+                return _hold_and_fail("verification_failed", v_code, v_msg, merge_sha=merge_sha, merged=True)
+
+            ff = _inert_git(canonical, "merge", "--ff-only", f"refs/remotes/origin/{MAIN}", check=False)
+            if ff.returncode != 0 or _inert_rev(canonical, f"refs/heads/{MAIN}") != merge_sha:
+                return _hold_and_fail("ff_failed", "merged_sync_failed",
+                                      f"Merged PR #{pr_number} verified at {merge_sha[:10]}, but fast-forward failed: {(ff.stderr or ff.stdout).strip()}",
+                                      merge_sha=merge_sha, merged=True)
+            clear_sync_hold_file(canonical)
+        except BaseException as exc:
+            return _hold_and_fail("verification_error", "post_merge_error",
+                                  f"Post-merge verification for PR #{pr_number} ({merge_sha[:10]}) raised {type(exc).__name__}: {exc}",
+                                  merge_sha=merge_sha, merged=True)
+
+    # 4. Best-effort thank-you comment as maintainer on GitHub
+    comment_id, comment_error = None, ""
+    if str(thanks_message or "").strip():
+        try:
+            cst, cdata, cerr = gh_api_fn(
+                f"repos/{repo_slug}/issues/{pr_number}/comments",
+                method="POST", payload={"body": str(thanks_message).strip()},
+            )
+            if 200 <= cst < 300 and isinstance(cdata, dict):
+                comment_id = cdata.get("id")
+            else:
+                comment_error = cerr or f"HTTP {cst}"
+        except Exception as exc:  # noqa: BLE001
+            comment_error = str(exc)
+
+    return {
+        "ok": True, "state": "landed", "sha": merge_sha, "head_sha": expected_head_sha,
+        "expected_main": expected_main, "pr_number": pr_number, "opener": opener_login,
+        "diff_sha256": expected_manifest["diff_sha256"], "merged_on_github": True,
+        "verified": True, "comment_id": comment_id, "comment_error": comment_error,
+        "message": f"Added PR #{pr_number} on {MAIN} at {merge_sha[:10]}.",
+    }
 
 
-# ---------------------------------------------------------------------------
-# CLI entry point (`bin/loam-accept-pr`)
-# ---------------------------------------------------------------------------
+def _resolve_canonical(project_name: str, canonical_override: Path | None) -> Path:
+    if canonical_override is not None:
+        return canonical_override
+    project = eng.resolve_project(project_name)
+    if project is None:
+        raise ValueError(f"Unknown project {project_name!r}")
+    return project.root
+
+
+def inspect_sync_hold(
+    *, project_name: str = "Loam", repo_slug: str = "",
+    canonical_override: Path | None = None,
+    gh_api_fn: Callable[..., tuple[int, Any, str]] = _gh_api,
+) -> dict[str, Any]:
+    canonical = _resolve_canonical(project_name, canonical_override)
+    hold = read_sync_hold(canonical)
+    local_main = _inert_rev(canonical, f"refs/heads/{MAIN}") or ""
+    fetch_error = ""
+    try:
+        _fetch_origin_main(canonical)
+    except Exception as exc:  # noqa: BLE001
+        fetch_error = str(exc)
+    origin_main = _inert_rev(canonical, f"refs/remotes/origin/{MAIN}") or ""
+    pr_state: dict[str, Any] | None = None
+    if hold and hold.get("pr_number"):
+        slug = repo_slug or str(hold.get("repo") or "") or _default_repo_slug(canonical)
+        try:
+            st, data, err = gh_api_fn(f"repos/{slug}/pulls/{int(hold['pr_number'])}")
+            if 200 <= st < 300 and isinstance(data, dict):
+                pr_state = {
+                    "number": data.get("number"), "state": data.get("state"),
+                    "merged": data.get("merged"), "merge_commit_sha": data.get("merge_commit_sha"),
+                    "head_sha": ((data.get("head") or {}).get("sha")),
+                    "base_ref": ((data.get("base") or {}).get("ref")),
+                }
+            else:
+                pr_state = {"error": err or f"HTTP {st}"}
+        except Exception as exc:  # noqa: BLE001
+            pr_state = {"error": str(exc)}
+    return {
+        "ok": True, "hold_active": hold is not None, "hold_path": str(wt.sync_hold_path(canonical)),
+        "hold": hold, "local_main": local_main, "origin_main": origin_main,
+        "fetch_error": fetch_error, "pr_state": pr_state,
+    }
+
+
+def clear_sync_hold(
+    *, confirm_origin_main: str, reason: str = "",
+    project_name: str = "Loam", canonical_override: Path | None = None,
+) -> dict[str, Any]:
+    canonical = _resolve_canonical(project_name, canonical_override)
+    hold = read_sync_hold(canonical)
+    if hold is None:
+        return {"ok": True, "cleared": False, "message": "No sync hold is active."}
+    confirm = str(confirm_origin_main or "").strip().lower()
+    if not SHA_RE.fullmatch(confirm):
+        return {"ok": False, "code": "confirm_sha_required", "message": "Pass --confirm-origin-main <40-hex-sha>."}
+    _fetch_origin_main(canonical)
+    origin_main = _inert_rev(canonical, f"refs/remotes/origin/{MAIN}") or ""
+    if origin_main != confirm:
+        return {"ok": False, "code": "origin_main_mismatch",
+                "message": f"origin/{MAIN} is {origin_main[:10]}, not {confirm[:10]}; re-inspect before clearing.",
+                "origin_main": origin_main}
+    clear_sync_hold_file(canonical)
+    return {"ok": True, "cleared": True, "origin_main": origin_main,
+            "reason": reason.strip(), "previous_hold": hold,
+            "message": f"Cleared sync hold at origin/{MAIN} {origin_main[:10]}."}
+
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(
-        prog="loam-accept-pr",
-        description="Test and rebase-merge a clean outside PR onto main under its author's name.",
-    )
-    ap.add_argument("--pr", type=int, required=True, help="Pull request number to accept")
-    ap.add_argument("--head-sha", default="", help="Exact 40-hex commit SHA that was read (required)")
-    ap.add_argument("--base", default=REQUIRED_BASE_REF, help="Expected target branch (must be main)")
-    ap.add_argument("--repo", default=DEFAULT_REPO, help="GitHub repository slug (default: loamhq/loam)")
-    ap.add_argument("--project", default="Loam", help="Direct-push project name (default: Loam)")
-    ap.add_argument("--thanks-file", type=Path, help="Optional file containing thanks comment text")
-    ap.add_argument("--status-file", type=Path, help="Optional JSON path updated as steps run")
-    ap.add_argument("--no-github-check", action="store_true", help="Skip GitHub Actions check-run lookup (tests only)")
+    ap = argparse.ArgumentParser(prog="loam-accept-pr")
+    ap.add_argument("--pr", type=int, default=0)
+    ap.add_argument("--head-sha", default="")
+    ap.add_argument("--base", default=MAIN)
+    ap.add_argument("--diff-sha256", default="")
+    ap.add_argument("--project", default="Loam")
+    ap.add_argument("--repo", default="")
+    ap.add_argument("--thanks", default="")
+    ap.add_argument("--notify-agent", default="")
+    ap.add_argument("--inspect-hold", action="store_true")
+    ap.add_argument("--clear-hold", action="store_true")
+    ap.add_argument("--confirm-origin-main", default="")
+    ap.add_argument("--reason", default="")
     args = ap.parse_args(argv)
 
-    thanks = ""
-    if args.thanks_file and args.thanks_file.is_file():
-        thanks = args.thanks_file.read_text(encoding="utf-8")
-
-    res = carry_over_pr(
-        args.pr,
-        expected_head_sha=args.head_sha,
-        expected_base_ref=args.base,
-        repo_slug=args.repo,
-        project_name=args.project,
-        thanks_comment=thanks,
-        status_file=args.status_file,
-        require_github_check=not args.no_github_check,
-    )
+    if args.inspect_hold:
+        res = inspect_sync_hold(project_name=args.project, repo_slug=args.repo)
+    elif args.clear_hold:
+        res = clear_sync_hold(confirm_origin_main=args.confirm_origin_main, reason=args.reason, project_name=args.project)
+    elif args.pr <= 0:
+        res = {"ok": False, "state": "failed", "code": "missing_pr", "message": "Pass --pr <n> --head-sha <40-hex>."}
+    else:
+        res = carry_over_pr(
+            args.pr, expected_head_sha=args.head_sha, expected_base=args.base,
+            expected_diff_sha256=args.diff_sha256, project_name=args.project,
+            repo_slug=args.repo, thanks_message=args.thanks,
+            notify_agent=args.notify_agent.strip() or None,
+        )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
 

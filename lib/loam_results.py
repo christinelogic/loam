@@ -108,10 +108,8 @@ def kick_all() -> dict:
     # (lib/loam_attention.py): the same drain hears both.
     try:
         import loam_attention  # noqa: PLC0415
-        if loam_attention.waiting(loam_attention.pending()):
-            who = loam_attention.persona()
-            if who:
-                agents.add(who)
+        for who in loam_attention.recipients(loam_attention.waiting(loam_attention.pending())):
+            agents.add(who)
     except Exception:  # noqa: BLE001 -- the sweep goes on without it
         pass
     return {agent: kick(agent) for agent in sorted(agents)}

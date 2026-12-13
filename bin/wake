@@ -1269,18 +1269,18 @@ def results_main(project: Path) -> int:
         if deliver_result(project, agent, vault, record) == "busy":
             return 0
     # The system's facts (2026-11-19, batch B step 5, lib/loam_attention.py):
-    # heard by whichever persona is the system persona now, all pending in
-    # one run.
+    # heard by whichever persona is the system persona now (or an explicit
+    # ``to`` recipient), all pending for that agent in one run.
     import loam_attention  # noqa: PLC0415
-    if loam_attention.persona() == agent and loam_attention.waiting(loam_attention.pending()):
+    if loam_attention.waiting(loam_attention.pending(agent)):
         deliver_attention(project, agent, vault)
     return 0
 
 
 def deliver_attention(project: Path, agent: str, vault: Path) -> str:
-    """Every pending fact about the system, one fresh run of the system
-    persona with them as its input. Nothing is posted. Returns ``busy``,
-    ``none``, ``ran`` or ``failed``."""
+    """Every pending fact routed to ``agent``, one fresh run with them as its
+    input. Nothing is posted. Returns ``busy``, ``none``, ``ran`` or
+    ``failed``."""
     import loam_attention as la  # noqa: PLC0415
     lane = la.LANE
     os.environ["LOAM_WAKE"] = lane
@@ -1291,7 +1291,7 @@ def deliver_attention(project: Path, agent: str, vault: Path) -> str:
     try:
         with loam_lock.hold(agent, lane, info={"engine": LANE_PROVIDER,
                                                "model": LANE_MODEL}):
-            records = la.pending()
+            records = la.pending(agent)
             dead = [r for r in records if r.get("given")]
             if dead:
                 # Their run died after the input went in: not given twice.

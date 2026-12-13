@@ -180,51 +180,53 @@ existing `CLA-1.0` commits because clause 4 already accommodates one).
 ## Carrying over accepted outside pull requests
 
 Gated repositories (`loam.pushGate = true`) refuse commits whose author or
-committer differs from the install's resolved identity. Clean outside pull
-requests are carried over via GitHub's rebase-merge so this box never pushes a
+committer differs from the install's resolved identity. Accepted outside pull
+requests are carried over via GitHub's squash-merge without running any
+contributed code on the maintainer's box, so this box never pushes a
 foreign-authored commit and the push gate keeps zero carve-outs:
 
 - **Off by default:** Outside-PR acceptance is gated by a single root-owned
   switch `[feedback] accept_enabled = true` in `/etc/loam/loam.toml` (default
   off, read directly with zero environment-variable override). `bin/loam-accept-pr`
-  re-checks it at start, after tests, and under the live lock immediately before
-  calling GitHub's merge API.
-- **Clean rebases onto `main` only (no handoff, no job launch):**
-  `bin/loam-accept-pr` (`lib/loam_pr_accept.py`) requires `--head-sha <40-hex>`
-  and targets `main` exclusively (refusing pull-request projects and non-`main`
-  bases). If a pull request conflicts with `main` or contains merge commits,
-  acceptance refuses immediately with `state="needs_update"` before any
-  contributed code runs, and the change is sent back to its author to update.
-  No engineer job, LLM session, or grant file is ever created.
-- **Base & head pinning + pre-checks:** Before testing, `bin/loam-accept-pr`
-  requires canonical `main == origin/main` (refusing `local_ahead`, `diverged`,
-  or an active sync hold), verifies the PR is open, non-draft, targets `main`,
-  and sits at `--head-sha`, checks GitHub's `"Commit sign-off & CLA"` run on
-  that head, self-verifies DCO + CLA-1.0 against `main:CLA.md` using
-  NUL-delimited `git rev-list`/`show`, cherry-picks onto `main` in a throwaway
-  scratch clone, and enforces `loam.pushDeny` on every rebased commit.
-- **Exact tree export & allowlist test seal:** Contributed code runs only
-  inside `lib/loam_pr_accept.run_untrusted_tests` on an exact tree exported
-  directly from `git ls-tree` + `git cat-file --batch` (never `git archive`, so
-  `.gitattributes` `export-ignore`/`export-subst` cannot hide or rewrite files;
-  submodules and escaping symlinks are refused) whose pure-Python git tree hash
-  matches `HEAD^{tree}`. The seal uses `unshare -Urmnpif --mount-proc`,
-  `setpriv --no-new-privs`, `prlimit`, and cgroup v2 `MemoryMax`/`TasksMax`
-  (when available), replaces `$HOME`, `/tmp`, `/var/tmp`, and `/dev/shm` with
-  private bounded RAM `tmpfs`, masks `/run`, `/etc/loam`, `/dev/mqueue`, and
-  `/etc/resolv.conf` empty read-only (blocking host Unix sockets and DNS),
-  binds only read-only `MCP_VENV` and `uv`, and caps wall-clock time and output.
-- **Post-merge verification & persistent sync hold:** Under the live lock right
-  before merging, `bin/loam-accept-pr` re-checks `accept_enabled()`, exact
-  `local main == origin/main`, and live PR `base.ref == "main"` + `head.sha`.
-  After GitHub's `PUT /repos/<repo>/pulls/<n>/merge` (`merge_method: "rebase"`,
-  `sha: head_sha`), it fetches `origin/main` and verifies `origin/main^{tree}`
-  and every commit in `main_tested..origin/main` (by BOTH `patch_id` and
-  `diff_sha256` plus message and author, regardless of identity) *before*
-  fast-forwarding local `main`. On any post-merge mismatch or sync failure,
-  local `main` is left untouched and `.git/loam-sync-hold.json` is written so
-  `lib/loam_worktree.sync_with_origin` blocks subsequent ordinary landings
-  loudly until a person inspects and clears it.
+  re-checks it at start and under the live lock immediately before writing the
+  write-ahead hold and calling GitHub's merge API.
+- **Zero on-box execution of contributed code:** `bin/loam-accept-pr`
+  (`lib/loam_pr_accept.py`) never runs PR tests locally, never rebases or checks
+  out a contributor's branch, and never touches the working tree before
+  post-merge verification succeeds. All public tests run on GitHub's runners
+  (`.github/workflows/checks.yml`: `Commit sign-off & CLA`, `App tests`, and
+  `Runtime tests`), and acceptance requires those checks green on the exact
+  pinned `--head-sha`.
+- **Simple refusals:** Any pull request targeting a branch other than `main`,
+  any pull-request project (`--project`), or any pull request that touches
+  `.github/`, `.gitattributes`, a symlink (`120000`), a submodule (`160000`), a
+  binary/truncated diff, or exceeds the size cap is refused outright. Conflicts
+  are detected from GitHub's mergeability state (or a confirmed HTTP 405
+  refusal) and return `state="needs_update"` so the change is sent back to its
+  author to update.
+- **One squash commit on GitHub:** Under the live lock, after verifying
+  `local main == origin/main`, pinned `base.ref == "main"`, pinned `head.sha`,
+  green GitHub checks, DCO + CLA-1.0 on every PR commit against `main:CLA.md`,
+  and `loam.pushDeny`, `bin/loam-accept-pr` calls
+  `PUT /repos/<repo>/pulls/<n>/merge` with `merge_method: "squash"`,
+  `sha: head_sha`, and a composed message carrying the contributor's verbatim
+  verified `Signed-off-by:` and `Contributor-agreement:` trailers under the PR
+  opener's name.
+- **Write-ahead sync hold & inert post-merge verification:** Before calling
+  GitHub's merge API, `bin/loam-accept-pr` writes and fsyncs
+  `.git/loam-sync-hold.json` (`state="merge_in_flight"`). After merge, inert
+  object-database git plumbing (hooks, fsmonitor, attributes, textconv, external
+  diff, filters, and system/global config disabled) fetches `origin/main` only
+  and verifies: exactly one new commit whose sole parent is `expected_main`,
+  author matching the PR opener, all verbatim verified trailers present, exact
+  path/mode/content match against the reviewed diff, and `loam.pushDeny` over
+  NUL-delimited paths (`core.quotePath=false`) and added lines. Only after every
+  check and the `--ff-only` local fast-forward succeed is `.git/loam-sync-hold.json`
+  removed. Any timeout, dropped connection, exception, or mismatch leaves the
+  hold standing by construction, alerts via `loam_attention.tell`, and blocks
+  subsequent ordinary landings in `lib/loam_worktree.sync_with_origin` until an
+  operator inspects (`bin/loam-accept-pr --inspect-hold`) and clears it
+  (`bin/loam-accept-pr --clear-hold --confirm-origin-main <sha>`).
 - **Zero impact on ordinary installs:** No grant files, no wall changes, and no
   push-gate carve-outs exist. Contributor commits already on `origin/main` are
   outside `origin/main..main`, so later ordinary landings never rewrite them.
