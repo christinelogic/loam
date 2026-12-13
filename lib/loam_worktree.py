@@ -1568,10 +1568,10 @@ def ensure_local_main(repo: Path) -> str | None:
     return f"made `{MAIN}` at {head[:7]}, the release this install runs"
 
 
-def sync_hold_path(repo: Path) -> Path:
+def sync_hold_path(repo: Path) -> Path | None:
     """Marker file placed inside canonical `.git/` before a PR carry-over merge
     and removed only after verification and fast-forward succeed. Resolves
-    `.git` gitdir pointer files too so it never lands in a working tree."""
+    `.git` gitdir pointer files too, and NEVER returns a working-tree path."""
     git_entry = repo / ".git"
     if git_entry.is_dir():
         return git_entry / "loam-sync-hold.json"
@@ -1582,10 +1582,11 @@ def sync_hold_path(repo: Path) -> Path:
                 gd = Path(first[7:].strip())
                 if not gd.is_absolute():
                     gd = (repo / gd).resolve()
-                return gd / "loam-sync-hold.json"
+                if gd.is_dir():
+                    return gd / "loam-sync-hold.json"
         except (OSError, IndexError):
             pass
-    return repo / "loam-sync-hold.json"
+    return None
 
 
 def sync_with_origin(repo: Path) -> str | None:
@@ -1595,16 +1596,21 @@ def sync_with_origin(repo: Path) -> str | None:
     from its remote is, because no merge here may rewrite either. A release
     install's own `main` is never synced (``local_main``)."""
     hold = sync_hold_path(repo)
-    if hold.is_file():
-        detail = ""
+    if hold is not None and hold.is_file():
+        code_tag = ""
         try:
             info = json.loads(hold.read_text(encoding="utf-8"))
-            detail = str(info.get("message") or info.get("code") or "").strip()
-        except (OSError, ValueError):
+            if isinstance(info, dict):
+                raw_code = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(info.get("code") or info.get("state") or ""))[:60]
+                pr_num = info.get("pr_number")
+                valid_pr = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
+                pr_part = f", PR #{pr_num}" if valid_pr else ""
+                code_tag = f"{raw_code}{pr_part}" if raw_code else (f"PR #{pr_num}" if valid_pr else "")
+        except (OSError, ValueError, TypeError):
             pass
         return (
             f"the canonical {MAIN} sync is held ({hold.name}"
-            + (f": {detail}" if detail else "")
+            + (f": {code_tag}" if code_tag else "")
             + "); a person must inspect local main vs origin/main and remove that file before landing"
         )
     if not has_remote(repo) or local_main(repo):
@@ -1616,7 +1622,7 @@ def sync_with_origin(repo: Path) -> str | None:
     if not remote or local == remote or is_ancestor(repo, remote, local):
         return None
     if is_ancestor(repo, local, remote):
-        out = git(repo, "merge", "--ff-only", remote, check=False)
+        out = git(repo, "merge", "--ff-only", "--no-overwrite-ignore", remote, check=False)
         return None if out.returncode == 0 else (
             f"the canonical checkout could not fast-forward to origin/{MAIN} "
             f"({remote[:7]}): {out.stderr.strip()[:300]}")

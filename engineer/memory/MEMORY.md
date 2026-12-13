@@ -4267,6 +4267,37 @@ listener for immediate notification in an open page.
       `.github/workflows/checks.yml` sets `LOAM_SKIP_APP_TEST=1` on `runtime-tests`
       to avoid duplicating the dedicated `app-tests` job, and `visual-preview.js`
       uses a 35 s default timeout for cold CI Chromium launches.
+  - Fifth-review hardening (2026-12-12):
+    - Platform project canonical path bug: `eng.resolve_project("Loam").root` is
+      `<repo>/engineer`, NOT `<repo>`. `lib/loam_pr_accept.py` now always resolves
+      canonical via `wt.canonical(project)` (zero `canonical_override` anywhere),
+      `wt.sync_hold_path` returns `None` when no real `.git` dir/pointer exists
+      (never a working-tree path), and tests exercise the real `Project(..., platform=True)`
+      and CLI `LOAM_CONFIG` path so canonical regressions fail tests immediately.
+    - No three-way merges: pre-merge reads GitHub's test merge commit
+      (`pr.merge_commit_sha`, requiring exact parents `[expected_main, head_sha]`)
+      and verifies every differing path in tree `T` matches the reviewed manifest
+      (mode + head blob, or reviewed deletion), refusing 3-way merges, renames
+      over `main`-edited files, and directory-rename moves pre-merge as
+      `needs_update`. Post-merge checks only `origin/main == merge_sha`, sole
+      parent `expected_main`, and `merge_sha^{tree} == expected_tree_sha`.
+      GitHub-written squash author/co-author metadata never raises a hold.
+    - Self-finishing hold journal (`resolve_hold`, called on the 5-minute
+      `loam_results.kick_all()` sweep as a single `stat()` when clear): definite
+      refusals (405/409/422, rate-limit 403) proven unmerged clear immediately;
+      ambiguous 5xx/timeout/transport errors and killed writers stay held and are
+      either completed (`_complete_after_merge`, writing `--result-file`) if GitHub
+      merged or released once after `AMBIGUOUS_HOLD_BOUND_S = 600`. Dead writers
+      are checked by `(pid, /proc/<pid>/stat field 22 start ticks)`; terminal
+      holds already told are never re-told as orphaned; zero contributor text
+      appears in holds, `wt.sync_with_origin` refusals, or `loam_attention` facts.
+    - Pre-merge hardening: `wt.canonical_ready` reuse + tracked cleanliness +
+      `local_main_ahead` vs `main_diverged`, `wt.sync_with_origin` `--no-overwrite-ignore`,
+      NUL-byte binary refusal (`changes == 0`, `patch is None`, non-empty blob),
+      `.gitignore` refusal, `copied` ignored-path check, hunk-counted LF-only
+      `_extract_added_lines`, skip-CI directive refusal, `(id, run_attempt)`
+      workflow run sort, clean `loam_lock.Busy` handling, and `.git`-optional
+      skip in `tests/test_no_tracked_harness.py`.
 
 
 

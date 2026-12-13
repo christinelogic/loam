@@ -74,7 +74,11 @@ def main() -> int:
         return 1
     print("PASS  self-test allows tracked app/memory/ and engineer/memory/")
 
-    # Live repository check.
+    # Live repository check (skip gracefully on a git-archive snapshot without .git).
+    if not (AGENTS / ".git").exists():
+        print("SKIP  not a git checkout (.git missing); self-tests passed")
+        print("\nOK: 0 failure(s)")
+        return 0
     res = subprocess.run(
         ["git", "-C", str(AGENTS), "ls-files", "-z"],
         capture_output=True, check=True,
