@@ -146,11 +146,11 @@ own `thread.*` rows cover the same things.
 | `appearance.desktop.theme` | Alias for the account's active theme | PATCH /api/settings/appearance | persona | no |
 | `appearance.location` | The saved place Sun mode times sunrise and sunset by, one for both kinds: `{latitude, longitude, source, timeZone}` rounded to 0.1°, or null | PATCH /api/settings/appearance | persona | no |
 | `appearance.{phone,desktop}.options.<theme>.<option>` | Two aliases for each account-wide option declared by an installed theme | PATCH /api/settings/appearance | persona | no |
-| `plugin.on` | A plugin on or off (not a theme-only plugin: that is `appearance.*.theme`) | PATCH /api/plugins/{id} | persona, conversation only | no |
+| `plugin.on` | A plugin on or off (not a theme-only plugin: that is `appearance.*.theme`) | PATCH /api/plugins/{id} | persona (turning on a plugin built on this box works from any run; turning off or toggling shipped/installed plugins is conversation only) | no |
 | `plugin.auto_update` | Apply updates with previously approved access at night. Resuming after edits requires confirmation that the installed folder may be replaced. | PATCH /api/plugins/{id} | persona, conversation only | no |
 | `plugin.install` | Install from a GitHub link: a preview, then the same link with its `confirm` | POST /api/plugins | persona, conversation only | no |
 | `plugin.remove` | Remove a plugin from the Yours layer | DELETE /api/plugins/{id} | persona, conversation only | no |
-| `plugin.restart` | Restart a server plugin's own unit (2026-11-13) | POST /api/plugins/{id}/restart | persona, conversation only | no |
+| `plugin.restart` | Restart a server plugin's own unit (2026-11-13) | POST /api/plugins/{id}/restart | persona (any run for a plugin built on this box; conversation only for shipped/installed plugins) | no |
 | `device.sidebar` | Desktop list column hidden | browser storage | device | — |
 | `device.dictation` | Dictation mode, longest take, microphone | browser storage | device | — |
 | `device.context_warning` | Where a chat's context warning shows | browser storage | device | — |

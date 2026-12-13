@@ -168,7 +168,14 @@ attention".
 (`paths.plugins` in `bin/loam-config show`), a git repository committed
 every 15 minutes, which updates never touch. A plugin there with the id of
 one Loam ships wins over it. Put a new one there, then turn it on in
-Settings › Plugins or with `mcp__engineer__settings`. A wrong manifest is
+Settings › Plugins or with `mcp__engineer__settings` (`set plugin.on true`,
+and `do plugin.restart` to restart its server). An agent can turn on and
+restart a plugin built on this box from any run — a conversation, a wake,
+a cron, or a run resumed by an engineer receipt — on every provider; the
+owner sees the change with the agent's name in Activity and can turn it off
+in one tap in Settings › Plugins. Turning a plugin off, toggling or
+restarting a shipped or Market/link-installed plugin, installing from a
+link, and removing a plugin stay conversation-only. A wrong manifest is
 listed as broken with its reason, line by line, and breaks nothing else.
 
 **A theme** is the quickest plugin to make. Copy one Loam ships (in
