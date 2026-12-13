@@ -185,27 +185,53 @@ accepted outside pull request while keeping the contributor as commit author
 and ensuring GitHub marks the pull request as **merged** (so the contributor's
 Loam notifies them and dissolves their local commits on update):
 
-- `bin/loam-accept-pr` (`lib/loam_pr_accept.py`) verifies preconditions before
-  executing any contributed code: the pull request is open, non-draft, and
-  targets `main`; GitHub's `"Commit sign-off & CLA"` check run passed on the
-  exact head SHA; and every commit passes `lib/loam_pr_terms.check_commits`
-  locally against `main:CLA.md`.
-- Once verified, it mints a narrow, PR-bound acceptance grant under
-  `<state>/accepted-contributions/<grant_id>.json` (`0600`). The push-gate
-  carve-out in `lib/loam_worktree.py` (`push_gate`, `settle_commits`,
-  `reauthor_landed`) honors only commits whose exact author, commit count,
-  repository, and verified DCO + CLA trailers match an active grant — never
-  an unaccepted foreign author, and always with `loam.pushDeny` fully enforced.
-- Clean rebases run the full test suite on the rebased tree and land via
-  GitHub's `PUT /repos/<repo>/pulls/<n>/merge` (`merge_method: "rebase"`,
-  pinned to `head_sha`), verify `origin/main^{tree}` matches the tested tree,
-  and fast-forward local `main`.
-- Conflicts (or test failures after merging `main`) hand off to a threadless
-  engineer job carrying a wall-protected `accepted-contribution.json` marker
-  verified against `<state>/accepted-contributions/`. Resolving conflicts with
-  `git merge --no-ff <pr_head_sha>` keeps the contributor's original commits
-  intact under their authorship and makes GitHub automatically mark the pull
-  request **merged** when `main` is pushed, even when `maintainer_can_modify`
-  is false.
+- **Off by default:** Outside-PR acceptance is gated by a single root-owned
+  switch `[feedback] accept_enabled = true` in `/etc/loam/loam.toml` (default
+  off, with no environment-variable bypass). Both `bin/loam-accept-pr` and any
+  maintainer triage UI enforce it before reading or touching PR code.
+- **Exact head binding & pre-checks:** `bin/loam-accept-pr`
+  (`lib/loam_pr_accept.py`) requires `--head-sha <40-char-sha>` naming the exact
+  commit that was reviewed. Before executing any contributed code, it requires
+  local `main` to equal `origin/main` (refusing if local `main` is ahead or
+  diverged), verifies the PR is open, non-draft, targets `main`, and still sits
+  at `--head-sha`, checks GitHub's `"Commit sign-off & CLA"` run on that head,
+  and independently verifies every commit against `main:CLA.md` with
+  `lib/loam_pr_terms.check_commits`.
+- **Short-lived, single-use, content-bound grants:** Once verified, it mints a
+  short-lived grant (30 min clean / 2 h handoff) under
+  `<state>/accepted-contributions/<grant_id>.json` (`0600`), masked with an
+  empty read-only `tmpfs` inside every walled job (`lib/loam_worktree.py`).
+  Every commit entry stores exact `sha`, author, `patch_id`, `diff_sha256`, and
+  `body_sha256`. `push_gate` and `settle_commits` accept a foreign-authored
+  commit only when an explicit grant is passed (never by scanning disk grants)
+  and the commit matches an unconsumed grant entry 1-to-1 by exact original SHA
+  or exact patch + verbatim message + author + DCO/CLA, always with
+  `loam.pushDeny` fully enforced. Grants are permanently retired via
+  `.consumed.jsonl` on completion so expired or replayed grants are refused.
+  Without an explicit grant, `reauthor_landed`, `push_gate`, `settle_commits`,
+  `push_origin`, and `land` behave identically to ordinary landings.
+- **Allowlist test seal:** Whenever `wt.land` runs with an accepted-PR grant
+  (clean rebase or conflict handoff), tests run inside `untrusted_test_argv` —
+  a clean `git archive` export (zero host `.git/hooks` or `.git/config`) inside
+  `unshare -Urmnpf --mount-proc` + `setpriv --no-new-privs` + `env -i`, with
+  `$HOME` and `/tmp` replaced by disposable RAM `tmpfs`, `MCP_VENV` and `uv`
+  bind-mounted read-only, `/etc/loam` and `/run/user/<uid>` masked empty
+  read-only, and loopback-only networking. Ordinary landings keep
+  `platform_argv` unchanged.
+- **Clean rebase & tree verification:** Clean rebases land via GitHub's
+  `PUT /repos/<repo>/pulls/<n>/merge` (`merge_method: "rebase"`, pinned to
+  `head_sha`), fetch `origin/main`, verify `origin/main^{tree}` equals the
+  tested tree *before* moving local `main`, and only then fast-forward local
+  `main`. A tree mismatch or post-merge fetch/sync failure leaves local `main`
+  untouched and reports `tree_mismatch` / `merged_sync_failed` loudly.
+- **Sealed, non-steering conflict handoff:** Conflicts hand off to a threadless
+  engineer job with `handoff_seal=True` (`--no-new-privs`, PID namespace,
+  credentials/vault/plugins/canonical-`.git` masked, dotfiles/venv/clone
+  `.git/config` & `.git/hooks` read-only, zero plugin MCP servers), read-only
+  `brief.md` omitting contributor PR title and raw test output, pre-fetched
+  `refs/loam/accepted-pr-<n>` pinned to `head_sha`, and a job-bound grant with
+  `require_head_ancestor=True`. Completion waits for systemd unit exit and
+  independently verifies canonical `main`, `origin/main`, and GitHub PR
+  `merged` state rather than trusting writable `result.json`.
 - Non-maintainer installs never invoke `bin/loam-accept-pr` and see zero
   change to ordinary landings or updates.

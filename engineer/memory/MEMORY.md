@@ -4210,14 +4210,39 @@ listener for immediate notification in an open page.
   merge commit). Both paths work even when `maintainer_can_modify` is false
   (typical for Device Flow fork PRs) and keep the contributor as commit author
   with exact `Signed-off-by:` and `Contributor-agreement: CLA-1.0` trailers.
-- **Narrow push-gate carve-out (`lib/loam_pr_accept.py`, `bin/loam-accept-pr`):**
-  `push_gate`, `settle_commits`, and `reauthor_landed` in `lib/loam_worktree.py`
-  take an optional `accepted` grant verified against
-  `<state>/accepted-contributions/<grant_id>.json` (cross-checked by
-  `grant_for_job` so an engineer job cannot forge a grant in its job dir).
-  `land()` skips `without_memory`/`only_memory` squashing when `accepted` is
-  set, `reauthor_landed()` never rewrites commits carrying an outside DCO+CLA
-  or active grant, and `loam.pushDeny` stays enforced on every commit.
+- **Hardened carry-over & allowlist test seal (`lib/loam_pr_accept.py`, `lib/loam_worktree.py`, `bin/engineer-job`):**
+  - Root-owned switch `[feedback] accept_enabled = true` in `/etc/loam/loam.toml`
+    gates acceptance (default off, zero env bypass). `--head-sha` is required on
+    every carry-over so a force-push after review is refused (`head_moved`).
+  - Grants carry an explicit `expires_at` TTL (30 min clean / 2 h handoff),
+    single-use retirement in `.consumed.jsonl`, per-commit `patch_id`,
+    `diff_sha256`, and `body_sha256`, and `bound_job_id` +
+    `require_head_ancestor` on conflict handoffs. `grants_dir()` is masked with
+    empty `ro` tmpfs inside every `walled()` job and `brief.md` is mounted
+    read-only. `push_origin()` never scans disk grants when `accepted is None`,
+    and `reauthor_landed()` behaves identically to ordinary landings when no
+    explicit grant is passed.
+  - Under `settle_commits(..., accepted=grant)`, an unmatching foreign commit is
+    left untouched (never silently re-authored into the maintainer's name) so
+    `push_gate()` refuses it loudly.
+  - `untrusted_test_argv` runs accepted-PR tests inside `unshare -Urmnpf
+    --mount-proc` + `setpriv --no-new-privs` + `env -i` from a clean `git
+    archive` export (zero host `.git/hooks` or `.git/config`), with `$HOME` and
+    `/tmp` replaced by RAM `tmpfs`, `MCP_VENV` and `uv` mounted read-only via
+    `mount --bind -o ro` (which succeeds in unprivileged userns where `--rbind`
+    + `remount,bind,ro` returns EPERM), `/etc/loam` and `/run/user/<uid>`
+    masked empty `ro`, and loopback-only networking. Ordinary landings keep
+    `platform_argv` unchanged.
+  - Conflict handoffs run under `handoff_seal=True` (`--no-new-privs`, PID
+    namespace, credentials/vault/plugins/canonical-`.git` masked, dotfiles and
+    clone `.git/config` + `.git/hooks` read-only, zero plugin MCP servers),
+    omit PR title and raw test output from the brief, pre-fetch
+    `refs/loam/accepted-pr-<n>`, and verify completion only after systemd unit
+    exit plus canonical `main` + `origin/main` + GitHub PR `merged` check.
+  - `github_rebase_merge` requires local `main == origin/main` before merging
+    and checks `origin/main^{tree} == expected_tree` *before* fast-forwarding
+    local `main` (`tree_mismatch` / `merged_sync_failed` never move local `main`
+    or report `"landed"`).
 
 
 
