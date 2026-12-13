@@ -74,4 +74,7 @@ jobs:
           uv venv mcp/.venv
           uv pip install --python mcp/.venv/bin/python -r mcp/requirements.txt
       - name: Run runtime test suite
+        env:
+          # App tests already run with dedicated cores in the sibling `app-tests` job.
+          LOAM_SKIP_APP_TEST: "1"
         run: python3 tests/run-all

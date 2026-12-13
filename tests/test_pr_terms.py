@@ -216,6 +216,24 @@ def main() -> int:
     check("mismatched author email in Contributor-agreement fails",
           not v_email["ok"] and v_email["wrong_emails"] == [bob_email])
 
+    wrong_dco_msg = f"Fix bug\n\nSigned-off-by: Bob Sample <{bob_email}>\n{cla_ada}\n"
+    v_dco_email = terms.check_commit_message(wrong_dco_msg, author_email=ada_email)
+    check("F5: mismatched author email in Signed-off-by fails with dco_email_mismatch",
+          not v_dco_email["ok"] and not v_dco_email["has_dco"]
+          and "dco_email_mismatch" in v_dco_email["reasons"], repr(v_dco_email))
+
+    # F7: merge commits skipped uniformly inside check_commits()
+    res_merge_skip = terms.check_commits([
+        {"sha": "aaa1", "subject": "Real change", "author_name": "Ada Sample",
+         "author_email": ada_email, "body": plain_appended, "parents": [{"sha": "000"}]},
+        {"sha": "bbb2", "subject": "Merge branch 'main' into feat", "author_name": "Ada Sample",
+         "author_email": ada_email, "body": "Merge branch 'main' into feat\n",
+         "parents": [{"sha": "aaa1"}, {"sha": "main0"}]},
+    ])
+    check("F7: check_commits skips merge commits uniformly",
+          res_merge_skip["ok"] is True and res_merge_skip["total"] == 1
+          and res_merge_skip["skipped_merges"] == 1, repr(res_merge_skip))
+
     bad_fmt_msg = f"Fix bug\n\n{dco_ada}\nContributor-agreement: yes\n"
     v_fmt = terms.check_commit_message(bad_fmt_msg, author_email=ada_email)
     check("malformed Contributor-agreement line fails",

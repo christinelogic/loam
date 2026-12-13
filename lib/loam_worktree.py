@@ -1569,11 +1569,23 @@ def ensure_local_main(repo: Path) -> str | None:
 
 
 def sync_hold_path(repo: Path) -> Path:
-    """Marker file placed inside canonical `.git/` only when a post-merge
-    carry-over verification fails (`tree_mismatch`, `commit_mismatch`, or
-    `merged_sync_failed`). Never created during ordinary operations."""
-    git_dir = repo / ".git"
-    return (git_dir if git_dir.is_dir() else repo) / "loam-sync-hold.json"
+    """Marker file placed inside canonical `.git/` before a PR carry-over merge
+    and removed only after verification and fast-forward succeed. Resolves
+    `.git` gitdir pointer files too so it never lands in a working tree."""
+    git_entry = repo / ".git"
+    if git_entry.is_dir():
+        return git_entry / "loam-sync-hold.json"
+    if git_entry.is_file():
+        try:
+            first = git_entry.read_text(encoding="utf-8").splitlines()[0].strip()
+            if first.startswith("gitdir:"):
+                gd = Path(first[7:].strip())
+                if not gd.is_absolute():
+                    gd = (repo / gd).resolve()
+                return gd / "loam-sync-hold.json"
+        except (OSError, IndexError):
+            pass
+    return repo / "loam-sync-hold.json"
 
 
 def sync_with_origin(repo: Path) -> str | None:

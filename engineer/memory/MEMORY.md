@@ -4241,7 +4241,32 @@ listener for immediate notification in an open page.
     that target is asleep).
   - Ordinary installs remain untouched: `bin/engineer-job` matches `5cf27519`
     byte-for-byte, and `lib/loam_worktree.py` adds only the `.git/loam-sync-hold.json`
-    check at the top of `sync_with_origin`.
+    check at the top of `sync_with_origin` (resolving `.git` pointer files too).
+  - Fourth-review hardening (2026-12-12):
+    - GitHub's `pr.base.sha` tracks current `main` (not the merge base); comparing
+      `expected_main...head_sha` via Compare API gives both the SHA-addressed file
+      list and the true `merge_base_commit.sha`. Post-merge verification checks exact
+      blob SHA-1 only on files `main` did not modify since `merge_base_commit`, and
+      per-path added-line containment (`Counter(actual_added) <= Counter(pr_added)`)
+      on files GitHub 3-way merged, with zero redundant post-merge deny scan (fixing
+      `allow` line false holds) and zero diff-header parsing.
+    - Failed merge calls (including 403/5xx/timeouts) clear the write-ahead hold
+      when live re-read confirms `merged == False` and `origin/main == expected_main`.
+    - Pre-merge refusals now bind `--expected-title` (refusing title edits and
+      hidden Unicode), require non-empty 64-hex `--diff-sha256`, pin required checks
+      to `.github/workflows/checks.yml` `pull_request` runs, bind non-merge commit
+      authorship and DCO+CLA emails to the PR opener (skipping merge commits in one
+      shared rule in `lib/loam_pr_terms.py`), and refuse locally ignored/excluded or
+      untracked paths (backed by `git merge --ff-only --no-overwrite-ignore` and
+      repo-wide `tests/test_no_tracked_harness.py`).
+    - Orphaned write-ahead holds (dead `pid` in `loam-sync-hold.json`) are detected
+      on the 5-minute `loam_results.kick_all()` sweep (`check_orphaned_hold`) and
+      alert once with zero contributor text.
+    - `tests/test_app.py` now parses Node 22 TAP output (`not ok N - ...` + YAML
+      diagnostics) as well as `spec` so CI logs name the exact failing app test;
+      `.github/workflows/checks.yml` sets `LOAM_SKIP_APP_TEST=1` on `runtime-tests`
+      to avoid duplicating the dedicated `app-tests` job, and `visual-preview.js`
+      uses a 35 s default timeout for cold CI Chromium launches.
 
 
 

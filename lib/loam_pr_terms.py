@@ -276,6 +276,27 @@ def exempt_reason(
     return None
 
 
+def is_merge_commit(commit: dict) -> bool:
+    """True when ``commit`` represents a merge commit (>1 parent).
+
+    One rule shared by CI (``check-pr``), the contributions plugin, and
+    ``lib/loam_pr_accept``: merge commits (such as GitHub's Update branch)
+    are skipped when checking contributor trailers because squash merges
+    discard them and their parent history is already on ``main``.
+    """
+    if commit.get("is_merge"):
+        return True
+    parents = commit.get("parents")
+    if isinstance(parents, (list, tuple)) and len(parents) > 1:
+        return True
+    try:
+        if int(commit.get("parent_count") or 0) > 1:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
 def check_commit_message(
     message: str,
     *,
@@ -312,7 +333,15 @@ def check_commit_message(
             else:
                 malformed_cla.append(ln.strip())
 
-    has_dco = bool(dco_matches)
+    valid_dco = [
+        item for item in dco_matches
+        if not want_email or item[1].lower() == want_email
+    ]
+    wrong_dco_emails = sorted({
+        item[1] for item in dco_matches
+        if want_email and item[1].lower() != want_email
+    })
+    has_dco = bool(valid_dco)
     valid_cla = [
         item for item in cla_matches
         if item[1] == want_ver and (not want_email or item[3].lower() == want_email)
@@ -331,7 +360,7 @@ def check_commit_message(
     has_cla = bool(valid_cla)
     reasons: list[str] = []
     if not has_dco:
-        reasons.append("missing_dco")
+        reasons.append("dco_email_mismatch" if wrong_dco_emails else "missing_dco")
     if not has_cla:
         if wrong_emails:
             reasons.append("cla_email_mismatch")
@@ -352,8 +381,13 @@ def check_commit_message(
         "cla_only": has_cla and not has_dco,
         "wrong_versions": wrong_versions,
         "wrong_emails": wrong_emails,
+        "wrong_dco_emails": wrong_dco_emails,
         "malformed_cla": malformed_cla,
         "reasons": reasons,
+        "matched_dco": (
+            f"{DCO_TRAILER_KEY}: {valid_dco[0][0]} <{valid_dco[0][1]}>"
+            if valid_dco else None
+        ),
         "matched_cla": (
             f"{CLA_TRAILER_KEY}: {valid_cla[0][0]} {valid_cla[0][2]} <{valid_cla[0][3]}>"
             if valid_cla else None
@@ -374,15 +408,19 @@ def check_commits(
     verified_logins: dict[str, str] | None = None,
 ) -> dict:
     """Check a list of commit dicts (`sha`, `subject`, `author_name`,
-    `author_email`, `body`). Returns a summary dict with `ok`, `checked`,
-    `agreed`, `exempt`, and `failures`."""
+    `author_email`, `body`, optional `parents`/`is_merge`). Merge commits are
+    skipped uniformly here so CI, plugin, and engine follow one rule."""
     want_id = cla_id(expected_version)
     vmap = verified_logins or {}
     agreed: list[dict] = []
     exempt: list[dict] = []
     failures: list[dict] = []
+    skipped_merges = 0
 
     for c in commits:
+        if is_merge_commit(c):
+            skipped_merges += 1
+            continue
         sha = str(c.get("sha") or "")
         short = sha[:12]
         subject = str(c.get("subject") or "").strip()
@@ -402,6 +440,7 @@ def check_commits(
                 "subject": subject,
                 "author_name": aname,
                 "author_email": aemail,
+                "matched_dco": verdict["matched_dco"],
                 "matched_cla": verdict["matched_cla"],
             })
             continue
@@ -441,7 +480,8 @@ def check_commits(
         "ok": not failures,
         "expected_id": want_id,
         "expected_version": expected_version,
-        "total": len(commits),
+        "total": len(agreed) + len(exempt) + len(failures),
+        "skipped_merges": skipped_merges,
         "agreed": agreed,
         "exempt": exempt,
         "failures": failures,

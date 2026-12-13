@@ -33,7 +33,7 @@ const DESKTOP_PAD_X = 20
 const DESKTOP_PAD_Y = 16
 const MAX_CAPTURE_HEIGHT = 6100
 const DEVICE_SCALE = 2
-const DEFAULT_TIMEOUT_MS = 20000
+const DEFAULT_TIMEOUT_MS = 35000
 // Linux sockaddr_un.sun_path is 108 bytes (107 chars + NUL); full Chromium
 // appends `/org.chromium.Chromium.XXXXXX/SingletonSocket` (45 bytes) to TMPDIR.
 const MAX_CHROMIUM_TMPDIR = 60

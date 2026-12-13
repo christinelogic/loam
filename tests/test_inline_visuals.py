@@ -137,7 +137,7 @@ def main() -> int:
         res = subprocess.run(
             [str(AGENTS / "bin" / "loam"), "visual", "--width", "390", "--mode", "dark",
              "--app-url", "", "--out", str(out_png)],
-            input=sample, capture_output=True, text=True, timeout=30,
+            input=sample, capture_output=True, text=True, timeout=60,
         )
         try:
             meta = json.loads(res.stdout) if res.stdout.strip() else {}
@@ -155,7 +155,7 @@ def main() -> int:
         ]) + "\n"
         mres = subprocess.run(
             [sys.executable, str(AGENTS / "mcp" / "engineer_server.py")],
-            input=mcp_in, capture_output=True, text=True, env=env, timeout=30,
+            input=mcp_in, capture_output=True, text=True, env=env, timeout=60,
         )
         frames = [json.loads(l) for l in mres.stdout.splitlines() if l.strip()]
         content = (frames[1].get("result") or {}).get("content", []) if len(frames) >= 2 else []

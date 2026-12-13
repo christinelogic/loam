@@ -104,6 +104,15 @@ def kick_all() -> dict:
     """The sweep's backstop: every agent owed a result by a run."""
     agents = {str(r.get("persona")) for r in lw.owed(by="run")
               if r.get("persona")}
+    # And any orphaned PR carry-over sync hold (e.g. an accept killed after
+    # writing the write-ahead hold) is noticed here on the 5-minute sweep.
+    try:
+        import loam_offline  # noqa: PLC0415
+        if not loam_offline.offline() and kicks_enabled():
+            import loam_pr_accept  # noqa: PLC0415
+            loam_pr_accept.check_orphaned_hold()
+    except Exception:  # noqa: BLE001 -- the sweep goes on without it
+        pass
     # And the system persona, when a fact about the system waits for it
     # (lib/loam_attention.py): the same drain hears both.
     try:
