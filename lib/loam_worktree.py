@@ -1597,7 +1597,7 @@ def sync_with_origin(repo: Path) -> str | None:
     install's own `main` is never synced (``local_main``)."""
     hold = sync_hold_path(repo)
     if hold is not None and hold.is_file():
-        code_tag, state, pr_num, valid_pr = "", "", None, False
+        code_tag, state, pr_num, valid_pr, overdue = "", "", None, False, False
         try:
             info = json.loads(hold.read_text(encoding="utf-8"))
             if isinstance(info, dict):
@@ -1607,11 +1607,22 @@ def sync_with_origin(repo: Path) -> str | None:
                 valid_pr = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
                 pr_part = f", PR #{pr_num}" if valid_pr else ""
                 code_tag = f"{raw_code}{pr_part}" if raw_code else (f"PR #{pr_num}" if valid_pr else "")
+                dl = int(info.get("resolve_deadline_epoch") or 0)
+                if not dl and int(info.get("created_epoch") or 0) > 0:
+                    dl = int(info["created_epoch"]) + 600
+                overdue = bool(info.get("overdue")) or bool(dl and time.time() >= dl)
         except (OSError, ValueError, TypeError):
             pass
         tag = f": {code_tag}" if code_tag else ""
         if state in ("merge_in_flight", "merge_uncertain"):
             pr_label = f"PR #{pr_num}" if valid_pr else "a pull request"
+            if overdue:
+                return (
+                    f"the canonical {MAIN} sync is held ({hold.name}{tag}): "
+                    f"accept for {pr_label} has been waiting past its bound; "
+                    f"check git fetch / GitHub access and run bin/loam-accept-pr --inspect-hold "
+                    f"(do not remove the file)"
+                )
             return (
                 f"the canonical {MAIN} sync is held ({hold.name}{tag}): "
                 f"an accept for {pr_label} is being completed and resolves itself; do not remove the file"

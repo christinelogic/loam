@@ -100,18 +100,42 @@ def kick_for(job_id: str) -> str | None:
     return kick(str(record["persona"]))
 
 
+def _sync_hold_present() -> bool:
+    """True iff the canonical checkout has a standing `.git/loam-sync-hold.json`.
+
+    Uses only `loam_config` + `Path` (already loaded) so a clear sweep does
+    not import `loam_pr_accept` or its dependency tree on every 5-minute run.
+    """
+    git_entry = lc.ROOT / ".git"
+    if git_entry.is_dir():
+        return (git_entry / "HEAD").is_file() and (git_entry / "loam-sync-hold.json").is_file()
+    if git_entry.is_file():
+        try:
+            first = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.startswith("gitdir:"):
+                gd = Path(first[7:].strip())
+                if not gd.is_absolute():
+                    gd = (lc.ROOT / gd).resolve()
+                return gd.is_dir() and (gd / "HEAD").is_file() and (gd / "loam-sync-hold.json").is_file()
+        except (OSError, IndexError):
+            pass
+    return False
+
+
 def kick_all() -> dict:
     """The sweep's backstop: every agent owed a result by a run."""
     agents = {str(r.get("persona")) for r in lw.owed(by="run")
               if r.get("persona")}
-    # And any standing PR carry-over sync hold (e.g. an accept killed after the
+    # Any standing PR carry-over sync hold (e.g. an accept killed after the
     # merge call or left uncertain by a 5xx/timeout) is resolved here on the
-    # 5-minute sweep; with no hold file this is one stat() and zero network I/O.
+    # 5-minute sweep; with no hold file this checks only `.git/HEAD` and the
+    # hold file with zero extra imports and zero network I/O.
     try:
-        import loam_offline  # noqa: PLC0415
-        if not loam_offline.offline():
-            import loam_pr_accept  # noqa: PLC0415
-            loam_pr_accept.resolve_hold()
+        if _sync_hold_present():
+            import loam_offline  # noqa: PLC0415
+            if not loam_offline.offline():
+                import loam_pr_accept  # noqa: PLC0415
+                loam_pr_accept.resolve_hold()
     except Exception:  # noqa: BLE001 -- the sweep goes on without it
         pass
     # And the system persona, when a fact about the system waits for it

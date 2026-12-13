@@ -3,21 +3,24 @@
 
 - Canonical is always `wt.canonical(project)` (repo root, never `engineer/`); holds live
   only in the real gitdir (`wt.sync_hold_path`).
-- Single merge base & zero 3-way merges: pre-merge proves `merge_base` is unique (ancestor
-  of `expected_main`, every PR commit parent is in PR or ancestor of `merge_base`, complete
-  commits list <= 250), checks local disk collisions and file/dir kind swaps, verifies
-  `main` touched neither any PR path nor any parent dir of PR files, self-checks
-  `compute_tree_sha(main_tree) == expected_main^{tree}`, and computes exact tree SHA-1 `T`.
+- Single merge base & zero 3-way merges: pre-merge proves `merge_base` is the unique merge
+  base of `expected_main` and `expected_head_sha` (complete commits list <= 250, `head` in
+  PR commits, `merge_base <= expected_main`, no PR commit `<= expected_main`, every PR
+  commit has >=1 parent in PR or `<= merge_base`, and `merge_base` is reached from `head`),
+  refuses non-UTF-8/NUL/lone-CR/hidden-Unicode filenames or patches, checks disk collisions
+  and kind swaps, verifies `main` touched neither any PR path nor any parent dir of PR files,
+  self-checks `compute_tree_sha(main_tree) == expected_main^{tree}`, and computes tree `T`.
 - One idempotent settle function (`_settle_hold_locked`) finishes every merge (direct and
   sweep): only wrong parent/tree on this PR's merge commit or `ff_failed` is terminal;
   order is verify -> fast-forward -> metadata -> thanks (bounded, never twice) -> result ->
-  clear hold last. Definite 4xx confirmed unmerged clear at once; 5xx/timeouts stay held
-  until settled or released once after `AMBIGUOUS_HOLD_BOUND_S` (600 s).
+  clear hold last. Definite 4xx confirmed unmerged clear at once; unmerged 5xx/timeouts
+  release once after `AMBIGUOUS_HOLD_BOUND_S` (600 s); fetch/GitHub/replica waits tell once
+  past the bound (`overdue=True`) and keep waiting without releasing unverified state.
 - Zero contributor-chosen text in holds, refusals, job messages, or facts.
 """
 from __future__ import annotations
 
-import argparse, hashlib, json, os, re, stat, subprocess, time, tomllib
+import argparse, base64, hashlib, json, os, re, stat, subprocess, time, tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -103,14 +106,23 @@ def _extract_added_lines(patch: str) -> list[str]:
     return added
 
 
+def _has_lone_cr(patch: str) -> bool:
+    """True if `patch` contains a bare CR (not part of a CRLF line ending)."""
+    lines = (patch[:-1] if patch.endswith("\n") else patch).split("\n")
+    for i, ln in enumerate(lines):
+        if "\r" in ln[:-1]: return True
+        if ln.endswith("\r") and i + 1 < len(lines) and lines[i + 1].startswith("\\"): return True
+    return False
+
+
 def check_pr_files_and_modes(
     files: list[dict[str, Any]], head_tree: dict[str, dict[str, str]], base_tree: dict[str, dict[str, str]],
     *, max_files: int = MAX_PR_FILES, max_patch_bytes: int = MAX_PR_PATCH_BYTES,
 ) -> tuple[bool, str, str, dict[str, Any]]:
-    """Validate touched files/modes (N8, N10, S4, `.gitignore`) and build expected diff manifest."""
+    """Validate touched files/modes/encodings (N8, N10, S4, F6, `.gitignore`) and build diff manifest."""
     if not files: return False, "empty_pr", "Pull request changes no files.", {}
     if len(files) > max_files: return False, "too_large", f"Pull request exceeds {max_files}-file limit.", {}
-    total_patch_bytes, manifest_files, added_or_mod, deleted, non_deleted = 0, [], {}, set(), []
+    total_patch_bytes, manifest_files, added_or_mod, deleted, non_deleted, late_nul_suspects = 0, [], {}, set(), [], []
     path_rules = (
         (is_github_path, "touches_github", "Changes files under `.github/`."),
         (is_gitattributes_path, "touches_gitattributes", "Changes `.gitattributes`."),
@@ -124,6 +136,7 @@ def check_pr_files_and_modes(
         if not fn: return False, "invalid_file_list", "Pull request file entry missing filename.", {}
         for p in (x for x in (fn, prev) if x):
             if any(ch in p for ch in ("\x00", "\r", "\n", "\t", "\ufffd")): return False, "unsupported_filename", "Unsupported filename characters.", {}
+            if detect_hidden_unicode(p): return False, "hidden_unicode_content", "PR filename contains hidden or bidirectional Unicode.", {}
             for pred, code, msg in path_rules:
                 if pred(p): return False, code, msg, {}
             modes = {str((tm.get(p) or {}).get("mode") or "") for tm in (head_tree, base_tree)}
@@ -139,6 +152,11 @@ def check_pr_files_and_modes(
         ):
             return False, "binary_or_incomplete", "Includes a binary or unrendered file.", {}
         patch_str = str(patch or "")
+        if patch_str:
+            if "\x00" in patch_str or "\ufffd" in patch_str or _has_lone_cr(patch_str):
+                return False, "unsupported_patch_encoding", "PR diff patch contains invalid UTF-8, NUL, or lone CR bytes.", {}
+            if detect_hidden_unicode(patch_str):
+                return False, "hidden_unicode_content", "PR diff patch contains hidden or bidirectional Unicode.", {}
         total_patch_bytes += len(patch_str.encode("utf-8", errors="replace"))
         if total_patch_bytes > max_patch_bytes: return False, "too_large", f"Diff exceeds {max_patch_bytes // 1024} KiB cap.", {}
         try: added_lines = _extract_added_lines(patch_str) if patch_str else []
@@ -150,6 +168,7 @@ def check_pr_files_and_modes(
             if not head_ent or head_mode not in ALLOWED_FILE_MODES or not SHA_RE.fullmatch(head_blob):
                 return False, "unsupported_file_mode", "Unsupported file mode.", {}
             non_deleted.append(fn)
+            if "^@" in patch_str: late_nul_suspects.append((fn, head_blob))
             if status == "renamed" and prev and prev != fn: deleted.add(prev)
             added_or_mod[fn] = {"status": status, "previous_filename": prev, "head_mode": head_mode,
                                 "head_blob": head_blob, "added_lines": added_lines}
@@ -162,6 +181,7 @@ def check_pr_files_and_modes(
         "diff_sha256": diff_sha256, "files": manifest_files, "added_or_mod": added_or_mod,
         "deleted": deleted, "created_paths": sorted(set(non_deleted)),
         "all_paths": set(added_or_mod) | deleted, "total_patch_bytes": total_patch_bytes,
+        "late_nul_suspects": late_nul_suspects,
     }
 
 
@@ -201,14 +221,7 @@ def check_local_ignored_paths(canonical: Path, paths: list[str]) -> list[str]:
     """Return any path ignored/excluded, colliding with disk/untracked/dir, or blocked by a non-dir parent (S4)."""
     clean = [_norm_path(p) for p in paths if _norm_path(p)]
     if not clean: return []
-    hits = [p for p in dict.fromkeys(clean) if is_per_install_harness_path(p)]
-    seen = set(hits)
-    ci = _inert_git(canonical, "check-ignore", "--no-index", "-z", "--stdin", check=False, text=False,
-                    input_bytes=b"\x00".join(p.encode("utf-8", errors="surrogateescape") for p in clean) + b"\x00")
-    if ci.returncode not in (0, 1): raise RuntimeError(f"git check-ignore failed (rc={ci.returncode})")
-    for raw in (ci.stdout.split(b"\x00") if ci.returncode == 0 and ci.stdout else ()):
-        if raw and (mp := _norm_path(raw.decode("utf-8", errors="surrogateescape"))) and mp not in seen:
-            hits.append(mp); seen.add(mp)
+    hits, seen = [], set()
     for p in clean:
         if p in seen: continue
         parent_blocked = False
@@ -227,6 +240,14 @@ def check_local_ignored_paths(canonical: Path, paths: list[str]) -> list[str]:
         except OSError: hits.append(p); seen.add(p); continue
         if is_dir or (exists and _inert_git(canonical, "ls-files", "--error-unmatch", "--", p, check=False).returncode != 0):
             hits.append(p); seen.add(p)
+    rem = [p for p in clean if p not in seen]
+    if rem:
+        ci = _inert_git(canonical, "check-ignore", "--no-index", "-z", "--stdin", check=False, text=False,
+                        input_bytes=b"\x00".join(p.encode("utf-8", errors="surrogateescape") for p in rem) + b"\x00")
+        if ci.returncode not in (0, 1): raise RuntimeError(f"git check-ignore failed (rc={ci.returncode})")
+        for raw in (ci.stdout.split(b"\x00") if ci.returncode == 0 and ci.stdout else ()):
+            if raw and (mp := _norm_path(raw.decode("utf-8", errors="surrogateescape"))) and mp not in seen:
+                hits.append(mp); seen.add(mp)
     return hits
 
 
@@ -331,6 +352,7 @@ def verify_pr_commits_and_compose_message(
     for c in commits_api:
         sha, cmeta = str(c.get("sha") or ""), c.get("commit") or {}
         ameta, msg = cmeta.get("author") or {}, str(cmeta.get("message") or "")
+        if detect_hidden_unicode(msg): return False, "hidden_unicode_content", "PR commit message contains hidden or bidirectional Unicode.", "", "", []
         aemail, gh_login = str(ameta.get("email") or ""), str(((c.get("author") or {}).get("login")) or "").strip()
         if sha and gh_login: verified_logins[sha] = gh_login
         entry = {"sha": sha, "subject": msg.splitlines()[0] if msg else "", "author_name": str(ameta.get("name") or ""),
@@ -468,13 +490,17 @@ def _post_thanks(repo_slug: str, pr_number: int, message: str) -> tuple[int | No
     return None, ("thanks_timeout" if (st == 0 and "timed out" in (err or "").lower()) else f"HTTP {st}")
 
 
-def _find_existing_thanks(repo_slug: str, pr_number: int, message: str) -> tuple[bool, int | None]:
+def _find_existing_thanks(repo_slug: str, pr_number: int, message: str, *, since_epoch: int = 0) -> tuple[bool, int | None]:
     want = (message or "").strip()
-    st, data, _ = _gh_api(f"repos/{repo_slug}/issues/{pr_number}/comments?per_page=100", timeout=THANKS_TIMEOUT_S)
-    if not (200 <= st < 300 and isinstance(data, list)): return False, None
-    for c in reversed(data):
-        if isinstance(c, dict) and str(c.get("body") or "").strip() == want: return True, c.get("id")
-    return True, None
+    ep = f"repos/{repo_slug}/issues/{pr_number}/comments"
+    if since_epoch > 0:
+        since_iso = datetime.fromtimestamp(max(0, since_epoch - 60), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ep = f"{ep}?since={since_iso}"
+    try: items, trunc = _gh_api_paginated(ep, max_pages=10, timeout=THANKS_TIMEOUT_S)
+    except RuntimeError: return False, None
+    for c in reversed(items):
+        if str(c.get("body") or "").strip() == want: return True, c.get("id")
+    return (False, None) if trunc else (True, None)
 
 
 def _validate_pr_snapshot(pr: dict[str, Any], *, pr_number: int, repo_slug: str, expected_head_sha: str,
@@ -537,21 +563,31 @@ def _parent_dirs(tree_map: dict[str, Any]) -> set[str]:
 
 def verify_single_merge_base(canonical: Path, expected_main: str, expected_head_sha: str,
                              merge_base_sha: str, commits_api: list[dict[str, Any]]) -> tuple[bool, str, str]:
-    """Prove `merge_base_sha` is the unique merge base of `expected_main` and `expected_head_sha` (S1)."""
+    """Prove `merge_base_sha` is the unique merge base of `expected_main` and `expected_head_sha` (S1, F1)."""
     msg = "Loam changed in ways that require updating this branch before accepting; please update the branch."
     is_anc = lambda a, b: _inert_git(canonical, "merge-base", "--is-ancestor", a, b, check=False).returncode == 0
-    pr_shas = {s for c in commits_api if SHA_RE.fullmatch(s := str(c.get("sha") or "").strip().lower())}
-    if expected_head_sha not in pr_shas or not is_anc(merge_base_sha, expected_main): return False, "needs_update", msg
-    anc_cache: dict[str, bool] = {}
+    parents_by_sha: dict[str, list[str]] = {}
     for c in commits_api:
-        parents = [str((p or {}).get("sha") or "").strip().lower() for p in (c.get("parents") or []) if isinstance(p, dict)]
-        if not parents: return False, "needs_update", msg
-        for p in parents:
-            if p in pr_shas: continue
-            if not SHA_RE.fullmatch(p): return False, "needs_update", msg
+        s = str(c.get("sha") or "").strip().lower()
+        ps = [str((p or {}).get("sha") or "").strip().lower() for p in (c.get("parents") or []) if isinstance(p, dict)]
+        if not SHA_RE.fullmatch(s) or not ps or any(not SHA_RE.fullmatch(p) for p in ps):
+            return False, "needs_update", msg
+        parents_by_sha[s] = ps
+    if expected_head_sha not in parents_by_sha or not is_anc(merge_base_sha, expected_main):
+        return False, "needs_update", msg
+    anc_cache: dict[str, bool] = {}
+    for s, ps in parents_by_sha.items():
+        if is_anc(s, expected_main): return False, "needs_update", msg
+        for p in ps:
+            if p in parents_by_sha: continue
             if p not in anc_cache: anc_cache[p] = is_anc(p, merge_base_sha)
             if not anc_cache[p]: return False, "needs_update", msg
-    return True, "ok", ""
+    seen, stack, saw_mb = {expected_head_sha}, [expected_head_sha], False
+    while stack:
+        for p in parents_by_sha[stack.pop()]:
+            if p == merge_base_sha: saw_mb = True
+            elif p in parents_by_sha and p not in seen: seen.add(p); stack.append(p)
+    return (True, "ok", "") if saw_mb else (False, "needs_update", msg)
 
 
 def verify_and_build_expected_tree_sha(
@@ -612,16 +648,22 @@ def _settle_hold_locked(canonical: Path, hold: dict[str, Any], *, notify_agent: 
                "message": f"Main sync hold active ({sc}) for PR #{pr_num} — inspect before clearing."}
         _write_result_file(result_file, out); return out
 
-    def _waiting(wait_code: str) -> dict[str, Any]:
+    def _waiting(wait_code: str, *, allow_overdue_tell: bool = True) -> dict[str, Any]:
         sc = _safe_code(wait_code)
-        _save({"state": "merge_uncertain", "code": sc, "pid": 0, "pid_start_ticks": 0})
+        dl = int(h.get("resolve_deadline_epoch") or (int(h.get("created_epoch") or 0) + AMBIGUOUS_HOLD_BOUND_S))
+        overdue = bool(allow_overdue_tell and time.time() >= dl)
+        t_st = _tell_once(sc, merge_sha=str(h.get("merge_sha") or ""), persist=False) if overdue else ""
+        _save({"state": "merge_uncertain", "code": sc, "overdue": overdue, "pid": 0, "pid_start_ticks": 0, "told_codes": told})
         out = {"ok": False, "state": "merge_uncertain", "code": sc, "hold_written": True, "hold_active": True,
-               "waiting": True, "orphaned": False, "merged_on_github": False, "message": f"Waiting to finish settling PR #{pr_num} ({sc})."}
+               "waiting": True, "overdue": overdue, "orphaned": False, "merged_on_github": False,
+               **({"tell_status": t_st} if t_st else {}),
+               "message": (f"Waiting past bound to finish settling PR #{pr_num} ({sc}) — inspect with --inspect-hold."
+                           if overdue else f"Waiting to finish settling PR #{pr_num} ({sc}).")}
         _write_result_file(result_file, out); return out
 
     def _maybe_release(wait_code: str) -> dict[str, Any]:
         if time.time() < int(h.get("resolve_deadline_epoch") or (int(h.get("created_epoch") or 0) + AMBIGUOUS_HOLD_BOUND_S)):
-            return _waiting(wait_code)
+            return _waiting(wait_code, allow_overdue_tell=False)
         _write_result_file(result_file, {"ok": False, "state": "failed", "code": "merge_unresolved_released",
                                          "message": f"Merge call for PR #{pr_num} was released unresolved after timeout.",
                                          "hold_written": False, "merged_on_github": False})
@@ -676,7 +718,7 @@ def _settle_hold_locked(canonical: Path, hold: dict[str, Any], *, notify_agent: 
     comment_id, comment_err = h.get("thanks_comment_id"), str(h.get("thanks_error") or "")
     if thanks_msg and comment_id is None and not comment_err:
         if h.get("thanks_attempted"):
-            ok_chk, found_id = _find_existing_thanks(slug, pr_num, thanks_msg)
+            ok_chk, found_id = _find_existing_thanks(slug, pr_num, thanks_msg, since_epoch=int(h.get("created_epoch") or 0))
             comment_id, comment_err = (found_id, "") if (ok_chk and found_id is not None) else (_post_thanks(slug, pr_num, thanks_msg) if ok_chk else (None, "thanks_uncertain"))
         else:
             _save({"thanks_attempted": True})
@@ -693,6 +735,18 @@ def _settle_hold_locked(canonical: Path, hold: dict[str, Any], *, notify_agent: 
     return out
 
 
+def _hold_is_overdue(hold: dict[str, Any]) -> bool:
+    if hold.get("overdue"): return True
+    dl = int(hold.get("resolve_deadline_epoch") or 0) or (int(hold.get("created_epoch") or 0) + AMBIGUOUS_HOLD_BOUND_S if int(hold.get("created_epoch") or 0) > 0 else 0)
+    return bool(dl and time.time() >= dl)
+
+
+def _hold_busy_error(hold: dict[str, Any]) -> tuple[str, str]:
+    if str(hold.get("state") or "") in ("merge_in_flight", "merge_uncertain") and not _hold_is_overdue(hold):
+        return "sync_hold_resolving", "Another pull request is still finishing its merge and resolves itself — try again in a few minutes."
+    return "sync_hold_active", "Canonical main sync hold is active; inspect with --inspect-hold before accepting."
+
+
 def _check_canonical_ready(canonical: Path) -> tuple[bool, str, str, str]:
     """Reuse landing's `wt.canonical_ready`, refresh stat cache (S11), and check ahead vs diverged (N8)."""
     _inert_git(canonical, "update-index", "-q", "--refresh", check=False)
@@ -701,7 +755,9 @@ def _check_canonical_ready(canonical: Path) -> tuple[bool, str, str, str]:
     ready_res: dict[str, Any] = {}
     if not wt.canonical_ready(canonical, ready_res):
         detail = str(ready_res.get("detail") or "")
-        if "loam-sync-hold.json" in detail: return False, "sync_hold_active", "Canonical main sync hold is active.", ""
+        if "loam-sync-hold.json" in detail:
+            hc, hm = _hold_busy_error(read_sync_hold(canonical) or {})
+            return False, hc, hm, ""
         if ready_res.get("reason") == "canonical": return False, "canonical_not_on_main", f"Canonical checkout is not on `{MAIN}`.", ""
         if "could not fast-forward" in detail: return False, "pre_sync_failed", f"Could not fast-forward local `{MAIN}` to `origin/{MAIN}`.", ""
         return False, "main_diverged", f"Canonical `{MAIN}` is not level with `origin/{MAIN}`.", ""
@@ -728,7 +784,7 @@ def carry_over_pr(
 ) -> dict[str, Any]:
     def _fail(code: str, msg: str, *, state: str = "failed", **extra: Any) -> dict[str, Any]:
         out = {"ok": False, "state": state, "code": _safe_code(code), "message": msg, **extra}
-        if state in ("needs_update", "merge_uncertain") or (state == "failed" and code not in ("accept_disabled", "busy", "sync_hold_active")): _write_result_file(result_file, out)
+        if state in ("needs_update", "merge_uncertain") or (state == "failed" and code not in ("accept_disabled", "busy", "sync_hold_active", "sync_hold_resolving")): _write_result_file(result_file, out)
         return out
 
     expected_head_sha = (expected_head_sha or "").strip().lower()
@@ -749,7 +805,9 @@ def carry_over_pr(
     if proj.pull_request: return _fail("project_unsupported", f"Project `{proj.name}` lands via pull requests and is not supported here.")
     if wt.sync_hold_path(canonical) is None: return _fail("no_gitdir", "Canonical checkout has no gitdir.")
     if not (slug := _repo_slug(canonical, repo_slug)): return _fail("invalid_repo_slug", "Repository slug must match `owner/name`.")
-    if read_sync_hold(canonical) is not None: return _fail("sync_hold_active", "Canonical main sync hold is active; inspect before accepting.")
+    if (hold_now := read_sync_hold(canonical)) is not None:
+        hc, hm = _hold_busy_error(hold_now)
+        return _fail(hc, hm)
 
     try:
         with loam_lock.live(proj.live_lock, f"accept-pr:{pr_number}", wait_seconds=lock_wait_s):
@@ -797,6 +855,12 @@ def carry_over_pr(
                 if not ok_mb: return _fail(mb_code, mb_msg, state="needs_update")
                 ok_f, f_code, f_msg, manifest = check_pr_files_and_modes(files, head_tree, mb_tree)
                 if not ok_f: return _fail(f_code, f_msg)
+                for _, blob_sha in (manifest.get("late_nul_suspects") or ()):
+                    _, bdata = _gh_dict(f"repos/{slug}/git/blobs/{blob_sha}")
+                    try: raw_b = base64.b64decode(str((bdata or {}).get("content") or "")) if bdata else None
+                    except ValueError: raw_b = None
+                    if raw_b is None or b"\x00" in raw_b:
+                        return _fail("binary_or_incomplete", "Includes a file containing a NUL byte.")
                 if expected_diff_sha256 and manifest["diff_sha256"] != expected_diff_sha256:
                     return _fail("diff_mismatch", "Live PR diff digest does not match the diff served to the reader.")
                 ok_tree, tree_code, tree_msg, expected_tree_sha = verify_and_build_expected_tree_sha(
@@ -880,7 +944,7 @@ def carry_over_pr(
 
 
 def resolve_hold(*, project_name: str = "Loam", notify_agent: str | None = None) -> dict[str, Any]:
-    """Settle an interrupted/ambiguous hold or ensure a terminal hold was told once. One stat() when clear."""
+    """Settle an interrupted/ambiguous hold or ensure a terminal hold was told once. Stat-only when clear."""
     proj, canonical = _resolve_project_and_canonical(project_name)
     if read_sync_hold(canonical) is None: return {"ok": True, "hold_active": False, "orphaned": False}
     try:
@@ -891,7 +955,10 @@ def resolve_hold(*, project_name: str = "Loam", notify_agent: str | None = None)
             res = _settle_hold_locked(canonical, hold, notify_agent=notify_agent)
             if res.get("state") == "landed": return {"ok": True, "hold_active": False, "resolved": True, "completed": True, "result": res}
             if res.get("state") == "merged_sync_failed": return {"ok": False, "hold_active": True, "resolved": True, "completed": False, "code": res.get("code", ""), "result": res}
-            if res.get("waiting"): return {"ok": True, "hold_active": True, "waiting": True, "orphaned": False, "code": res.get("code", "")}
+            if res.get("waiting"):
+                return {"ok": True, "hold_active": True, "waiting": True, "overdue": bool(res.get("overdue")),
+                        "orphaned": False, "code": res.get("code", ""),
+                        **({"tell_status": res["tell_status"]} if res.get("tell_status") else {})}
             return res
     except loam_lock.Busy:
         return {"ok": True, "hold_active": True, "busy": True, "orphaned": False}
@@ -915,18 +982,40 @@ def inspect_sync_hold(*, project_name: str = "Loam", repo_slug: str | None = Non
             "fetch_error": fetch_err, "pr_state": pr_state}
 
 
-def clear_sync_hold(*, confirm_origin_main: str, reason: str = "", project_name: str = "Loam") -> dict[str, Any]:
-    _, canonical = _resolve_project_and_canonical(project_name)
-    if (hold := read_sync_hold(canonical)) is None: return {"ok": True, "cleared": False, "message": "No sync hold is active."}
-    if not SHA_RE.fullmatch(confirm := str(confirm_origin_main or "").strip().lower()):
-        return {"ok": False, "code": "confirm_sha_required", "message": "Pass --confirm-origin-main <40-hex-sha>."}
-    _fetch_origin_main(canonical)
-    origin_main = _inert_rev(canonical, f"refs/remotes/origin/{MAIN}") or ""
-    if origin_main != confirm:
-        return {"ok": False, "code": "origin_main_mismatch", "message": f"origin/{MAIN} is {origin_main[:10]}, not {confirm[:10]}; re-inspect before clearing.", "origin_main": origin_main}
-    clear_sync_hold_file(canonical)
-    return {"ok": True, "cleared": True, "origin_main": origin_main, "reason": reason.strip(),
-            "previous_hold": hold, "message": f"Cleared sync hold at origin/{MAIN} {origin_main[:10]}."}
+def clear_sync_hold(*, confirm_origin_main: str, reason: str = "", project_name: str = "Loam",
+                    force_resolving: bool = False, lock_wait_s: float = 15.0) -> dict[str, Any]:
+    proj, canonical = _resolve_project_and_canonical(project_name)
+    try:
+        with loam_lock.live(proj.live_lock, "clear-hold", wait_seconds=lock_wait_s):
+            if (hold := read_sync_hold(canonical)) is None:
+                return {"ok": True, "cleared": False, "message": "No sync hold is active."}
+            if not SHA_RE.fullmatch(confirm := str(confirm_origin_main or "").strip().lower()):
+                return {"ok": False, "cleared": False, "code": "confirm_sha_required", "message": "Pass --confirm-origin-main <40-hex-sha>."}
+            state = str(hold.get("state") or "")
+            if _writer_alive(hold.get("pid"), hold.get("pid_start_ticks")):
+                return {"ok": False, "cleared": False, "code": "active_writer", "message": "An accept process is currently active; wait for it to finish."}
+            if state in ("merge_in_flight", "merge_uncertain") and not force_resolving:
+                return {"ok": False, "cleared": False, "code": "hold_resolving", "state": state,
+                        "message": "Sync hold is still resolving; wait for --check-hold or pass --force-resolving after inspecting origin/main."}
+            _fetch_origin_main(canonical)
+            origin_main = _inert_rev(canonical, f"refs/remotes/origin/{MAIN}") or ""
+            if origin_main != confirm:
+                return {"ok": False, "cleared": False, "code": "origin_main_mismatch",
+                        "message": f"origin/{MAIN} is {origin_main[:10]}, not {confirm[:10]}; re-inspect before clearing.", "origin_main": origin_main}
+            rf = str(hold.get("result_file") or "")
+            if rf and state in ("merge_in_flight", "merge_uncertain"):
+                pr_n = _pos_int(hold.get("pr_number"))
+                _write_result_file(rf, {
+                    "ok": False, "state": "failed", "code": "hold_cleared_manually",
+                    "hold_written": False, "merged_on_github": False, "origin_main": origin_main,
+                    "message": f"Sync hold for PR #{pr_n} was manually cleared before verification completed (origin/{MAIN} at {origin_main[:10]}).",
+                })
+            clear_sync_hold_file(canonical)
+            return {"ok": True, "cleared": True, "origin_main": origin_main, "reason": reason.strip(),
+                    "forced_resolving": bool(force_resolving and state in ("merge_in_flight", "merge_uncertain")),
+                    "previous_hold": hold, "message": f"Cleared sync hold at origin/{MAIN} {origin_main[:10]}."}
+    except loam_lock.Busy:
+        return {"ok": False, "cleared": False, "code": "busy", "message": "Another landing or accept is running right now — try again in a moment."}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -934,11 +1023,11 @@ def main(argv: list[str] | None = None) -> int:
     for fl in ("--head-sha", "--confirm-origin-main", "--reason", "--thanks"): ap.add_argument(fl, default="")
     for fl in ("--diff-sha256", "--expected-title", "--repo", "--notify-agent", "--result-file"): ap.add_argument(fl, default=None)
     ap.add_argument("--pr", type=int); ap.add_argument("--base", default=MAIN); ap.add_argument("--project", default="Loam")
-    for fl in ("--inspect-hold", "--check-hold", "--clear-hold"): ap.add_argument(fl, action="store_true")
+    for fl in ("--inspect-hold", "--check-hold", "--clear-hold", "--force-resolving"): ap.add_argument(fl, action="store_true")
     a = ap.parse_args(argv)
     if a.inspect_hold: res = inspect_sync_hold(project_name=a.project, repo_slug=a.repo)
     elif a.check_hold: res = resolve_hold(project_name=a.project, notify_agent=a.notify_agent)
-    elif a.clear_hold: res = clear_sync_hold(confirm_origin_main=a.confirm_origin_main, reason=a.reason, project_name=a.project)
+    elif a.clear_hold: res = clear_sync_hold(confirm_origin_main=a.confirm_origin_main, reason=a.reason, project_name=a.project, force_resolving=a.force_resolving)
     elif a.pr:
         res = carry_over_pr(a.pr, expected_head_sha=a.head_sha, expected_base=a.base,
                             expected_diff_sha256="" if a.diff_sha256 is None else a.diff_sha256,

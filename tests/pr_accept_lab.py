@@ -120,7 +120,6 @@ def files(mb, head, patch_overrides=None):
                 if inh and ln.startswith("+"): adds += 1
                 elif inh and ln.startswith("-"): dels += 1
         status = {"A": "added", "M": "modified", "D": "removed", "R": "renamed", "C": "copied", "T": "changed"}[st]
-        if st == "M" and osha == nsha and om != nm: status = "changed"
         e = {"sha": nsha, "filename": new, "status": status, "additions": adds, "deletions": dels, "changes": adds + dels}
         if old: e["previous_filename"] = old
         if patch is not None: e["patch"] = patch
@@ -145,6 +144,10 @@ def test_merge(s, head):
     return p.returncode == 0, (p.stdout.split("\n")[0].strip() if p.stdout else "")
 
 
+def _stale_base(pr, t):
+    return pr.get("stale_commits_base") or pr.get("opened_base") or t
+
+
 def pr_obj(s, n):
     pr = s["prs"][str(n)]
     head = g("rev-parse", pr["head_ref"]); t = tip()
@@ -159,22 +162,31 @@ def pr_obj(s, n):
         obj.update(state="closed", merged=True, merged_at="2026-12-12T00:00:01Z", merge_commit_sha=pr.get("merge_commit_sha"),
                    mergeable=None, mergeable_state="unknown")
     else:
-        mb = g("merge-base", t, head)
-        ok, _ = test_merge(s, head)
-        fl = files(mb, head, pr.get("patch_overrides"))
+        list_base = _stale_base(pr, t)
+        mb = g("merge-base", list_base, head, check=False) or g("merge-base", t, head, check=False)
+        fl = files(mb, head, pr.get("patch_overrides")) if mb else []
         if pr.get("drop_compare_file"):
             fl = [f for f in fl if f["filename"] != pr["drop_compare_file"]]
-        obj.update(state=pr.get("state", "open"), merged=False, mergeable=ok, mergeable_state="clean" if ok else "dirty",
-                   merge_commit_sha=pr.get("test_merge_sha"), changed_files=len(fl),
-                   commits=len(g("rev-list", f"{t}..{head}").split()))
+        # Real GitHub returns mergeable=None on the first read right after main moves.
+        if pr.get("opened_base") and t != pr.get("opened_base") and pr.get("mergeable_computed_for") != t:
+            pr["mergeable_computed_for"] = t
+            mg, mgs = None, "unknown"
+        else:
+            ok, _ = test_merge(s, head)
+            mg, mgs = ok, ("clean" if ok else "dirty")
+        n_commits = len(pr["override_commits"]) if pr.get("override_commits") is not None else len(g("rev-list", f"{list_base}..{head}", check=False).split())
+        obj.update(state=pr.get("state", "open"), merged=False, mergeable=mg, mergeable_state=mgs,
+                   merge_commit_sha=pr.get("test_merge_sha"), changed_files=len(fl), commits=n_commits)
     obj.update(pr.get("overrides") or {})
     return obj
 
 
 def commits(s, n):
     pr = s["prs"][str(n)]; head = g("rev-parse", pr["head_ref"]); out = []
-    base = tip() if not pr.get("merged") else pr.get("merged_base")
-    revs = g("rev-list", "--reverse", f"{base}..{head}").split()
+    if pr.get("override_commits") is not None:
+        return list(pr["override_commits"])
+    base = pr.get("merged_base") if pr.get("merged") else _stale_base(pr, tip())
+    revs = g("rev-list", "--reverse", f"{base}..{head}", check=False).split()
     if pr.get("max_commits_return") is not None:
         revs = revs[:int(pr["max_commits_return"])]
     for sha in revs:
@@ -209,7 +221,9 @@ def jobs_for(s, rid):
 
 def do_merge(s, n, payload):
     pr = s["prs"][str(n)]
-    if pr.get("merged") or pr.get("state", "open") != "open":
+    if pr.get("merged"):
+        return 200, {"sha": pr.get("merge_commit_sha"), "merged": True, "message": "Pull Request successfully merged"}
+    if pr.get("state", "open") != "open":
         return 405, {"message": "Pull Request is not mergeable"}
     head = g("rev-parse", pr["head_ref"])
     if (payload or {}).get("sha") and payload["sha"] != head:
@@ -245,6 +259,13 @@ def route(s, method, ep, payload, accept):
     m = re.fullmatch(r"pulls/(\d+)", rest)
     if m and method == "GET":
         return (200, pr_obj(s, m.group(1))) if m.group(1) in s["prs"] else (404, {"message": "Not Found"})
+    if m and method == "PATCH" and m.group(1) in s["prs"]:
+        pr = s["prs"][m.group(1)]
+        if isinstance(payload, dict) and payload.get("state") in ("open", "closed"):
+            pr["state"] = payload["state"]
+            if payload["state"] == "open":
+                pr["opened_base"] = tip(); pr.pop("stale_commits_base", None)
+        return 200, pr_obj(s, m.group(1))
     if rest == "pulls" and method == "GET":
         out = []
         for n in s["prs"]:
@@ -255,8 +276,9 @@ def route(s, method, ep, payload, accept):
     m = re.fullmatch(r"pulls/(\d+)/files", rest)
     if m:
         pr = s["prs"][m.group(1)]; head = g("rev-parse", pr["head_ref"])
-        mb = g("merge-base", pr.get("merged_base") or tip(), head)
-        fl = files(mb, head, pr.get("patch_overrides"))
+        b_ref = pr.get("merged_base") if pr.get("merged") else _stale_base(pr, tip())
+        mb = g("merge-base", b_ref, head, check=False) or g("merge-base", tip(), head, check=False)
+        fl = files(mb, head, pr.get("patch_overrides")) if mb else []
         if pr.get("drop_compare_file"):
             fl = [f for f in fl if f["filename"] != pr["drop_compare_file"]]
         return 200, page(fl)
@@ -266,7 +288,9 @@ def route(s, method, ep, payload, accept):
     if m:
         a, b = m.groups()
         # Pick one merge base naturally (or explicit override for criss-cross tests).
-        mb = s.get("force_compare_mb") or g("merge-base", a, b)
+        mb = s.get("force_compare_mb") or g("merge-base", a, b, check=False)
+        if not mb:
+            return 200, {"merge_base_commit": {"sha": a}, "files": files(a, b)[:300], "total_commits": 1}
         if accept and "diff" in accept:
             return 200, g("diff", "-M", "--full-index", "-U3", mb, b, text=False).decode("utf-8", "replace")
         patch_ov, drop_f = None, None
@@ -278,9 +302,13 @@ def route(s, method, ep, payload, accept):
         fl = files(mb, b, patch_ov)
         if drop_f:
             fl = [f for f in fl if f["filename"] != drop_f]
-        return 200, {"merge_base_commit": {"sha": mb}, "files": fl[:300], "total_commits": len(g("rev-list", f"{a}..{b}").split())}
+        return 200, {"merge_base_commit": {"sha": mb}, "files": fl[:300], "total_commits": len(g("rev-list", f"{a}..{b}", check=False).split())}
     m = re.fullmatch(r"git/trees/([0-9a-f]{40})", rest)
     if m: return 200, {"sha": m.group(1), "tree": tree(m.group(1)), "truncated": bool(s.get("truncate_trees"))}
+    m = re.fullmatch(r"git/blobs/([0-9a-f]{40})", rest)
+    if m:
+        raw_b = g("cat-file", "blob", m.group(1), text=False)
+        return 200, {"sha": m.group(1), "encoding": "base64", "content": base64.b64encode(raw_b).decode("ascii")}
     if rest == "actions/runs":
         sha = (q.get("head_sha") or [""])[0]
         return 200, {"total_count": len(runs_for(s, sha)), "workflow_runs": page(runs_for(s, sha))}
@@ -298,12 +326,20 @@ def route(s, method, ep, payload, accept):
     m = re.fullmatch(r"issues/(\d+)/comments", rest)
     if m and method == "GET":
         pr_n = int(m.group(1))
-        rows = [{"id": c["id"], "body": c["body"]} for c in (s.get("comments") or []) if c["pr"] == pr_n]
+        since = (q.get("since") or [""])[0]
+        rows = []
+        for c in (s.get("comments") or []):
+            if c["pr"] != pr_n: continue
+            cts = str(c.get("created_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(c.get("at") or 0))))
+            if since and cts < since: continue
+            rows.append({"id": c["id"], "body": c["body"], "created_at": cts, "updated_at": cts})
         return 200, page(rows)
     if m and method == "POST":
         cid = 1000 + len(s.get("comments") or []) + 1
-        s.setdefault("comments", []).append({"id": cid, "pr": int(m.group(1)), "body": (payload or {}).get("body"), "at": time.time()})
-        return 201, {"id": cid}
+        now_t = time.time()
+        cts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_t))
+        s.setdefault("comments", []).append({"id": cid, "pr": int(m.group(1)), "body": (payload or {}).get("body"), "at": now_t, "created_at": cts})
+        return 201, {"id": cid, "created_at": cts}
     if rest == "contents/CLA.md":
         txt = g("show", "refs/heads/main:CLA.md", check=False)
         return 200, {"content": base64.b64encode(txt.encode()).decode(), "encoding": "base64"}
@@ -740,10 +776,16 @@ class AcceptLab:
         self.state_path.write_text(json.dumps(s, indent=1), encoding="utf-8")
 
     def open_pr(self, n: int = 7, title: str = "Fix greeting", opener: str = "ada-sample", **kw: Any) -> None:
+        base_tip = self.tip()
         self.set_state(lambda s: s["prs"].__setitem__(str(n), {
             "title": title, "opener": opener, "state": "open",
-            "head_ref": f"refs/pull/{n}/head", **kw,
+            "head_ref": f"refs/pull/{n}/head", "opened_base": base_tip, **kw,
         }))
+
+    def reopen_pr(self, n: int = 7) -> None:
+        """Model closing & reopening a PR on GitHub (refreshes stale commit/file lists)."""
+        cur_tip = self.tip()
+        self.set_state(lambda s: s["prs"][str(n)].update({"state": "open", "opened_base": cur_tip}))
 
     def fault(self, method: str, match: str, do: str, **kw: Any) -> None:
         self.set_state(lambda s: s["faults"].append({"method": method, "match": match, "do": do, **kw}))

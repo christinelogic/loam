@@ -4287,8 +4287,8 @@ listener for immediate notification in an open page.
       `origin/main == merge_sha`, sole parent `expected_main`, and
       `merge_sha^{tree} == T`. GitHub-written squash author/co-author metadata
       never raises a hold.
-    - Self-finishing hold journal (`resolve_hold`, called on the 5-minute
-      `loam_results.kick_all()` sweep as a single `stat()` when clear): definite
+    - Self-finishing hold journal (`resolve_hold`, triggered from the 5-minute
+      `loam_results.kick_all()` sweep only when `_sync_hold_present()` sees a hold): definite
       refusals (405/409/422, rate-limit 403) proven unmerged clear immediately;
       ambiguous 5xx/timeout/transport errors and killed writers stay held and are
       either completed (`_complete_after_merge`, writing `--result-file`) if GitHub
@@ -4305,11 +4305,12 @@ listener for immediate notification in an open page.
       skip in `tests/test_no_tracked_harness.py`.
   - Sixth-review hardening (2026-12-13):
     - Single merge base proof (`verify_single_merge_base`, `MAX_PR_COMMITS = 250`,
-      complete commit list): empirically confirmed on real GitHub that a criss-cross
-      two-merge-base PR makes `compare` pick one base while GitHub's squash merge
-      uses a virtual merge base (silently reverting `main`). Now refused pre-merge
-      as `needs_update` whenever any PR commit parent outside the PR is not an
-      ancestor of `merge_base`.
+      complete commit list): a criss-cross two-merge-base PR makes `compare` pick
+      one base while recursive `merge-ort` uses a virtual merge base (silently
+      reverting `main` unless refused, and GitHub's own multi-base squash choice
+      is undocumented). Refused pre-merge as `needs_update` whenever any PR commit
+      parent outside the PR is not an ancestor of `merge_base` (and completed in
+      seventh-review hardening below so absorbed PR commits are refused too).
     - Local disk & filename readiness: empirically confirmed GitHub API renders
       non-UTF-8 (Latin-1) filenames as U+FFFD across `/compare`, `/pulls/N/files`,
       and `/git/trees`; engine and plugin both refuse U+FFFD filenames, file<->dir
@@ -4334,11 +4335,40 @@ listener for immediate notification in an open page.
       verified here (Minute-11 backstop).
     - Real-CLI, real-git-object test suite (`tests/pr_accept_lab.py` + rewritten
       `tests/test_pr_accept.py`) replaced injected-mock unit tests in `lib/loam_pr_accept.py`
-      (all test-injection kwargs removed; line count `<= 957`). Tests run real
-      `bin/loam-accept-pr` through a `gh` stub on `PATH` backed by real git objects
-      and `git merge-tree --write-tree`, using `unshare -Urmn` bind-mount of
-      `/etc/loam/loam.toml` on Loam hosts (and a test-only `DEFAULT_CONFIG_PATH`
-      fallback only when `/etc/loam/loam.toml` does not exist on CI).
+      (all test-injection kwargs removed). Tests run real `bin/loam-accept-pr` through
+      a `gh` stub on `PATH` backed by real git objects and `git merge-tree --write-tree`,
+      using `unshare -Urmn` bind-mount of `/etc/loam/loam.toml` on Loam hosts (and a
+      test-only `DEFAULT_CONFIG_PATH` fallback only when `/etc/loam/loam.toml` does
+      not exist on CI).
+  - Seventh-review hardening (2026-12-13):
+    - Complete five-premise unique-merge-base proof (`verify_single_merge_base`):
+      GitHub's `/pulls/N/commits` is cached from the PR's original base and can
+      contain commits already absorbed into `main`, leaving two merge bases `{P1, X}`
+      even when all outside parents are ancestors of `P1`. `verify_single_merge_base`
+      now also checks (4) no listed PR commit is an ancestor of `expected_main` and
+      (5) `merge_base` is reached as a boundary parent from `expected_head_sha` inside
+      the list (`B <= H`), proving `common_anc(M, H) == anc(B)` mathematically.
+    - Patch-text encoding & hidden Unicode (engine + plugin): refuses `U+FFFD`, raw
+      NUL, lone CR (`\r` not part of CRLF; clean CRLF allowed), late NUL past Git's
+      8 KB sniff window (raw git blob check only when `^@` appears in the patch),
+      and hidden/bidi Unicode in PR titles, filenames, patches, and commit messages.
+    - Overdue wait tells & safe `--clear-hold`: `fetch_pending`, `github_unreachable`,
+      and `merge_tip_pending` mark `overdue: true` and emit one attention alert past
+      `AMBIGUOUS_HOLD_BOUND_S = 600` without releasing unverified state; `wt.sync_with_origin`
+      separates resolving, overdue, and terminal refusal messages; queued accepts
+      behind a non-overdue resolving hold return `sync_hold_resolving`. `--clear-hold`
+      now takes `loam_lock.live`, refuses active writers, refuses resolving holds
+      without `--force-resolving`, and writes `state="failed", code="hold_cleared_manually"`
+      to `result_file` on forced clear.
+    - Thanks comment lookup uses `?since=<created_epoch - 60>` with `_gh_api_paginated(max_pages=10)`
+      (empirically confirmed GitHub returns issue comments oldest-first and `?since=`
+      is inclusive `>=`).
+    - Zero-import 5-minute sweep: `lib/loam_results.kick_all()` checks `_sync_hold_present()`
+      via already-loaded `lc.ROOT` + `Path` before importing `loam_offline`/`loam_pr_accept`,
+      eliminating the 13-module cold import cost on clear installs.
+    - Removed duplicate `is_per_install_harness_path` from `check_local_ignored_paths`
+      so `check_pr_files_and_modes` is the single authoritative check; added real-CLI
+      tests killing every surviving protection from the 7th-review mutation suite.
 
 
 

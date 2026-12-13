@@ -1136,9 +1136,470 @@ def test_parser_deny_checks_and_contributor_text_isolation() -> None:
               not g2["ready"] and "RAW_HOLD_CANARY_TEXT" not in json.dumps(g2), g2)
 
 
+# ---------------------------------------------------------------------------
+# 6. Seventh-review regressions (F1-F6, sweep import cost, R7_m* protections)
+# ---------------------------------------------------------------------------
+
+def test_seventh_review_protections() -> None:
+    # F1 (p21): stale /pulls/N/commits after main absorbs a PR commit via merge commit.
+    with AcceptLab("f1_stale_cc") as lab:
+        p0 = lab.base
+        lab.fork_from(p0)
+        x = lab.fork_commit({"lib/secfix.py": "SEC = 'FIXED by X'\n"}, msg="X security fix", push=False)
+        lab.fork_commit({"docs/x2.txt": "x2\n"}, msg="X2", push=False)
+        p1 = lab.main_commit({"docs/p1.txt": "p1\n"}, msg="P1 unrelated")
+        lab.g(lab.fork, "fetch", "-q", "origin")
+        lab.g(lab.fork, "merge", "-q", "--no-ff", "--no-commit", p1, check=False)
+        lab.g(lab.fork, "read-tree", "-u", "--reset", p1)
+        (lab.fork / "docs/typo.txt").write_text("typo fix\n", encoding="utf-8")
+        lab.g(lab.fork, "add", "-A")
+        lab.g(lab.fork, "commit", "-q", "-m", "Merge main into fix")
+        h = lab.g(lab.fork, "rev-parse", "HEAD")
+        lab.g(lab.fork, "push", "-q", "-f", str(lab.origin), f"{h}:refs/pull/7/head")
+        lab.open_pr(7, title="Fix typo")
+        # Owner merges X into main via --no-ff; stub keeps /pulls/7/commits stale (listing X, X2, H).
+        lab.g(lab.maint, "fetch", "-q", "origin", "refs/pull/7/head")
+        lab.g(lab.maint, "reset", "-q", "--hard", "origin/main")
+        lab.g(lab.maint, "merge", "-q", "--no-ff", "-m", "Merge X", x)
+        lab.g(lab.maint, "push", "-q", "origin", "main")
+        lab.g(lab.canon, "fetch", "-q", "origin")
+        lab.g(lab.canon, "merge", "-q", "--ff-only", "origin/main")
+        m_tip = lab.tip()
+        rc, res, _, _ = lab.accept(7)
+        check("F1 (p21): stale-list PR after main absorbed commit X refused pre-merge as needs_update",
+              rc != 0 and (res or {}).get("state") == "needs_update"
+              and len(lab.state().get("merges") or []) == 0
+              and lab.tip() == m_tip
+              and (lab.canon / "lib/secfix.py").read_text(encoding="utf-8") == "SEC = 'FIXED by X'\n",
+              (rc, res, lab.state().get("merges")))
+        # Close & reopen refreshes the stale commits list; X2's parent X is still not <= P1 so still refused.
+        lab.reopen_pr(7)
+        rc2, res2, _, _ = lab.accept(7)
+        check("F1: after close/reopen refresh, two-merge-base PR is still refused pre-merge as needs_update",
+              rc2 != 0 and (res2 or {}).get("state") == "needs_update"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc2, res2))
+
+    # R7_m1: merge_base reported by compare is NOT an ancestor of expected_main (same tree as main so only is_anc catches it).
+    with AcceptLab("r7_m1_mb_not_anc") as lab:
+        a_env = {"GIT_AUTHOR_NAME": lab.author[0], "GIT_AUTHOR_EMAIL": lab.author[1],
+                 "GIT_COMMITTER_NAME": lab.author[0], "GIT_COMMITTER_EMAIL": lab.author[1]}
+        tr = lab.g(lab.origin, "rev-parse", f"{lab.base}^{{tree}}")
+        body = (
+            "Feature commit\n\n"
+            f"Signed-off-by: {lab.author[0]} <{lab.author[1]}>\n"
+            f"Contributor-agreement: CLA-1.0 {lab.author[0]} <{lab.author[1]}>\n"
+        )
+        c1 = lab.g(lab.origin, "commit-tree", tr, "-p", lab.base, "-m", body, env=a_env)
+        lab.g(lab.origin, "update-ref", "refs/heads/tmp-r7m1", c1)
+        lab.g(lab.canon, "fetch", "-q", "origin", "tmp-r7m1")
+        lab.fork_from(c1)
+        h = lab.fork_commit({"docs/guide.txt": "r7m1\n"})
+        lab.open_pr(7)
+        h_msg = lab.g(lab.origin, "log", "-1", "--format=%B", h)
+        lab.set_state(lambda s: (
+            s["prs"]["7"].__setitem__("overrides", {"commits": 1}),
+            s["prs"]["7"].__setitem__("override_commits", [{
+                "sha": h, "parents": [{"sha": c1}], "author": {"login": "ada-sample"},
+                "commit": {"author": {"name": lab.author[0], "email": lab.author[1]}, "message": h_msg},
+            }]),
+            s.__setitem__("force_compare_mb", c1),
+        ))
+        rc, res, _, _ = lab.accept(7, head=h, digest="a" * 64)
+        check("R7_m1: merge_base not ancestor of expected_main refused pre-merge as needs_update",
+              rc != 0 and (res or {}).get("state") == "needs_update"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m2: expected_head_sha not present in /pulls/N/commits list (same count, different SHA).
+    with _fresh_pr("r7_m2_head_missing") as lab:
+        h = lab.head()
+        fake_c = {"sha": "1" * 40, "parents": [{"sha": lab.base}], "author": {"login": "ada-sample"},
+                  "commit": {"author": {"name": "Ada Sample", "email": "200+ada-sample@users.noreply.github.com"},
+                             "message": "Fake\n\nSigned-off-by: Ada Sample <200+ada-sample@users.noreply.github.com>\n"
+                                        "Contributor-agreement: CLA-1.0 Ada Sample <200+ada-sample@users.noreply.github.com>"}}
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("override_commits", [fake_c]))
+        rc, res, _, _ = lab.accept(head=h)
+        check("R7_m2: head missing from PR commits list refused pre-merge as needs_update",
+              rc != 0 and (res or {}).get("state") == "needs_update"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m4: rootless/orphan PR commit merged into PR branch (reaches merge_base via other parent, so ONLY `if not parents:` catches it).
+    with AcceptLab("r7_m4_rootless") as lab:
+        a_env = {"GIT_AUTHOR_NAME": lab.author[0], "GIT_AUTHOR_EMAIL": lab.author[1],
+                 "GIT_COMMITTER_NAME": lab.author[0], "GIT_COMMITTER_EMAIL": lab.author[1]}
+        body = (
+            "Orphan commit\n\n"
+            f"Signed-off-by: {lab.author[0]} <{lab.author[1]}>\n"
+            f"Contributor-agreement: CLA-1.0 {lab.author[0]} <{lab.author[1]}>\n"
+        )
+        lab.fork_from()
+        c1 = lab.fork_commit({"docs/guide.txt": "r7m4\n"})
+        tr_c1 = lab.g(lab.origin, "rev-parse", f"{c1}^{{tree}}")
+        tr_base = lab.g(lab.origin, "rev-parse", f"{lab.base}^{{tree}}")
+        orphan = lab.g(lab.origin, "commit-tree", tr_base, "-m", body, env=a_env)
+        h = lab.g(lab.origin, "commit-tree", tr_c1, "-p", c1, "-p", orphan, "-m", "Merge unrelated\n", env=a_env)
+        lab.g(lab.origin, "update-ref", "refs/pull/7/head", h)
+        lab.open_pr(7, title="Orphan merged PR")
+        c1_msg = lab.g(lab.origin, "log", "-1", "--format=%B", c1)
+        lab.set_state(lambda s: (
+            s["prs"]["7"].__setitem__("overrides", {"commits": 3}),
+            s["prs"]["7"].__setitem__("override_commits", [
+                {"sha": c1, "parents": [{"sha": lab.base}], "author": {"login": "ada-sample"},
+                 "commit": {"author": {"name": lab.author[0], "email": lab.author[1]}, "message": c1_msg}},
+                {"sha": orphan, "parents": [], "author": {"login": "ada-sample"},
+                 "commit": {"author": {"name": lab.author[0], "email": lab.author[1]}, "message": body}},
+                {"sha": h, "parents": [{"sha": c1}, {"sha": orphan}], "author": {"login": "ada-sample"},
+                 "commit": {"author": {"name": lab.author[0], "email": lab.author[1]}, "message": "Merge unrelated\n"}},
+            ]),
+        ))
+        rc, res, _, _ = lab.accept(7, head=h, digest="a" * 64)
+        check("R7_m4: parentless (orphan) PR commit refused pre-merge as needs_update",
+              rc != 0 and (res or {}).get("state") == "needs_update"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # F1 premise (5): merge_base is an ancestor of expected_main AND outside parent <= merge_base,
+    # yet merge_base is NOT reached from head (head is based on older p < merge_base, compare lies about mb).
+    with AcceptLab("f1_mb_not_reached") as lab:
+        a_env = {"GIT_AUTHOR_NAME": lab.author[0], "GIT_AUTHOR_EMAIL": lab.author[1],
+                 "GIT_COMMITTER_NAME": lab.author[0], "GIT_COMMITTER_EMAIL": lab.author[1]}
+        p_old = lab.base
+        lab.fork_from(p_old)
+        h = lab.fork_commit({"docs/guide.txt": "from p_old\n"})
+        tr = lab.g(lab.origin, "rev-parse", f"{p_old}^{{tree}}")
+        m1 = lab.g(lab.origin, "commit-tree", tr, "-p", p_old, "-m", "Empty advance on main\n", env=a_env)
+        lab.g(lab.origin, "update-ref", "refs/heads/main", m1)
+        lab.g(lab.canon, "fetch", "-q", "origin")
+        lab.g(lab.canon, "merge", "-q", "--ff-only", "origin/main")
+        lab.open_pr(7)
+        lab.set_state(lambda s: s.__setitem__("force_compare_mb", m1))
+        rc, res, _, _ = lab.accept(7, head=h, digest="a" * 64)
+        check("F1 premise (5): merge_base not reachable from head refused pre-merge as needs_update",
+              rc != 0 and (res or {}).get("state") == "needs_update"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # F2 (H1): github_unreachable past deadline tells ONCE, sets overdue=True, keeps hold, updates landing refusal.
+    with _fresh_pr("f2_h1_gh_unreach") as lab:
+        lab.fault("PUT", r"pulls/7/merge", "status", arg=502)
+        lab.accept()
+        lab.fault("GET", r"pulls/7$", "status", arg=401, times=20, body={"message": "Bad credentials"})
+        g_before = lab.landing_gate()
+        _expire_hold(lab)
+        rc1, res1, _, _ = lab.cli("--check-hold")
+        facts_1 = lab.facts()
+        g_after = lab.landing_gate()
+        rc2, res2, _, _ = lab.cli("--check-hold")
+        facts_2 = lab.facts()
+        check("F2 (H1): github_unreachable past bound tells once, stays held, and stops saying 'resolves itself'",
+              "resolves itself" in str((g_before.get("result") or {}).get("detail") or "")
+              and rc1 == 0 and (res1 or {}).get("waiting") is True and (res1 or {}).get("overdue") is True
+              and lab.hold() is not None and (lab.hold() or {}).get("overdue") is True
+              and len(facts_1) == 1 and "github_unreachable" in str(facts_1[0].get("fact") or "")
+              and len(facts_2) == 1
+              and "resolves itself" not in str((g_after.get("result") or {}).get("detail") or "")
+              and "--inspect-hold" in str((g_after.get("result") or {}).get("detail") or ""),
+              (res1, res2, len(facts_1), len(facts_2), g_after))
+
+    # F2 (H1b): fetch_pending past deadline tells ONCE, stays held, then recovers cleanly when remote returns.
+    with _fresh_pr("f2_h1b_fetch_pend") as lab:
+        lab.fault("PUT", r"pulls/7/merge", "then_status", arg=502)
+        lab.accept()
+        orig_url = lab.g(lab.canon, "remote", "get-url", "origin")
+        lab.g(lab.canon, "remote", "set-url", "origin", str(lab.dir / "gone.git"))
+        _expire_hold(lab)
+        rc1, res1, _, _ = lab.cli("--check-hold")
+        rc2, res2, _, _ = lab.cli("--check-hold")
+        facts_after = lab.facts()
+        g_ov = lab.landing_gate()
+        lab.g(lab.canon, "remote", "set-url", "origin", orig_url)
+        rc3, res3, _, _ = lab.cli("--check-hold")
+        check("F2 (H1b): fetch_pending tells once past bound, never releases unverified, recovers when remote fixed",
+              rc1 == 0 and (res1 or {}).get("overdue") is True and len(facts_after) == 1
+              and "fetch_pending" in str(facts_after[0].get("fact") or "")
+              and "resolves itself" not in str((g_ov.get("result") or {}).get("detail") or "")
+              and rc3 == 0 and (res3 or {}).get("completed") is True and lab.hold() is None
+              and lab.local_main() == lab.tip(),
+              (res1, res2, res3, len(facts_after), g_ov))
+
+    # F4 (H2): --clear-hold refuses resolving hold without --force-resolving, takes live lock, writes result_file on forced clear.
+    with _fresh_pr("f4_clear_hold") as lab:
+        lab.fault("PUT", r"pulls/7/merge", "then_status", arg=502)
+        lab.accept()
+        _, insp, _, _ = lab.cli("--inspect-hold")
+        om = (insp or {}).get("origin_main") or ""
+        rc_ref, res_ref, _, _ = lab.cli("--clear-hold", f"--confirm-origin-main={om}")
+        # Hold live lock in another process -> --clear-hold --force-resolving returns busy.
+        lp = lab.lock_path()
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        with lp.open("a+") as fp:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                rc_busy, res_busy, _, _ = lab.cli("--clear-hold", f"--confirm-origin-main={om}", "--force-resolving")
+            finally:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        rc_ok, res_ok, _, _ = lab.cli("--clear-hold", f"--confirm-origin-main={om}", "--force-resolving", "--reason=inspected")
+        rf_after = lab.result_json()
+        check("F4 (H2): --clear-hold refuses resolving hold, takes live lock, and records hold_cleared_manually on --force-resolving",
+              rc_ref != 0 and (res_ref or {}).get("code") == "hold_resolving" and (res_ref or {}).get("cleared") is False
+              and rc_busy != 0 and (res_busy or {}).get("code") == "busy"
+              and rc_ok == 0 and (res_ok or {}).get("cleared") is True and (res_ok or {}).get("forced_resolving") is True
+              and lab.hold() is None
+              and (rf_after or {}).get("state") == "failed" and (rf_after or {}).get("code") == "hold_cleared_manually",
+              (res_ref, res_busy, res_ok, rf_after))
+
+    # F5 (H8): thanks comment is NEVER duplicated even when PR has 1,050 prior comments (>10 pages without ?since=).
+    with _fresh_pr("f5_h8_1050_comments") as lab:
+        old_comments = [
+            {"id": 1 + i, "pr": 7, "body": f"discussion {i}", "at": 1000 + i, "created_at": "2025-01-01T00:00:00Z"}
+            for i in range(1050)
+        ]
+        lab.set_state(lambda s: s.__setitem__("comments", old_comments))
+        lab.fault("POST", r"issues/7/comments", "kill_parent_after")
+        rc_k, _, _, _ = lab.accept(extra=("--thanks=Thank you for the patch!",))
+        rc_r, res_r, _, _ = lab.cli("--check-hold")
+        thanks_n = sum(1 for c in (lab.state().get("comments") or []) if c["pr"] == 7 and c["body"] == "Thank you for the patch!")
+        res_inner = (res_r or {}).get("result") or {}
+        check("F5 (H8): killed after thanks POST with 1,050 prior comments finds existing thanks via ?since= (1 total, not 2)",
+              rc_k != 0 and rc_r == 0 and (res_r or {}).get("completed") is True
+              and thanks_n == 1 and res_inner.get("comment_id") is not None and not res_inner.get("comment_error"),
+              (rc_k, rc_r, res_r, thanks_n))
+
+    # F6: patch encoding refusals (U+FFFD, lone CR, raw NUL, hidden bidi/ZW) + clean CRLF allowed + late NUL (^@) blob check.
+    for lbl, bad_patch, want_code in (
+        ("ufffd", "@@ -0,0 +1 @@\n+caf\ufffd bad", "unsupported_patch_encoding"),
+        ("lone_cr", "@@ -0,0 +1,2 @@\n+visible = 1\rhidden = 2\n+ok", "unsupported_patch_encoding"),
+        ("raw_nul", "@@ -0,0 +1 @@\n+a\x00b", "unsupported_patch_encoding"),
+        ("bidi_patch", "@@ -0,0 +1 @@\n+x = '\u202eadmin'", "hidden_unicode_content"),
+    ):
+        with _fresh_pr(f"f6_{lbl}") as lab:
+            lab.set_state(lambda s, bp=bad_patch: s["prs"]["7"].__setitem__("patch_overrides", {"docs/guide.txt": bp}))
+            rc, res, _, _ = lab.accept(digest="a" * 64)
+            check(f"F6: patch with {lbl} refused pre-merge as {want_code}",
+                  rc != 0 and (res or {}).get("code") == want_code and len(lab.state().get("merges") or []) == 0,
+                  (rc, res))
+
+    with AcceptLab("f6_crlf_ok") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/crlf.txt": b"one\r\ntwo\r\n"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("F6: clean CRLF file lands without false refusal",
+              rc == 0 and (res or {}).get("state") == "landed", (rc, res))
+
+    with AcceptLab("f6_late_nul") as lab:
+        lab.fork_from()
+        payload_bytes = (b"text line\n" * 900) + b"tail\x00nul\n"
+        lab.fork_commit({"docs/late_nul.txt": payload_bytes})
+        lab.open_pr()
+        # Simulate GitHub rendering late NUL (>8000 bytes) as literal ^@ in patch while blob contains \x00.
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("patch_overrides", {"docs/late_nul.txt": "@@ -0,0 +1 @@\n+tail^@nul"}))
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("F6: late NUL rendered as ^@ in patch is caught via blob check as binary_or_incomplete",
+              rc != 0 and (res or {}).get("code") == "binary_or_incomplete" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    with AcceptLab("f6_literal_caret_at_ok") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/caret.txt": "echo ^@\n"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("F6: genuine ASCII '^@' with no NUL byte in blob lands cleanly",
+              rc == 0 and (res or {}).get("state") == "landed", (rc, res))
+
+    with AcceptLab("f6_hidden_commit_msg") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/new.txt": "ok\n"}, msg="Clean\u200bmsg")
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("F6: hidden Unicode in PR commit message refused pre-merge as hidden_unicode_content",
+              rc != 0 and (res or {}).get("code") == "hidden_unicode_content" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # Verdict (d) caution: PR queued behind a resolving hold gets sync_hold_resolving ("try again in a few minutes").
+    with AcceptLab("verdict_d_resolving_hold") as lab:
+        lab.fork_from(lab.base); lab.fork_commit({"docs/a.txt": "a\n"}, n=7); lab.open_pr(7, title="PR 7")
+        lab.fork_from(lab.base); lab.fork_commit({"docs/b.txt": "b\n"}, n=8); lab.open_pr(8, title="PR 8")
+        lab.fault("PUT", r"pulls/7/merge", "status", arg=502)
+        lab.accept(7)
+        rc8, res8, _, _ = lab.accept(8)
+        check("Verdict (d): PR behind resolving hold returns sync_hold_resolving (not 'inspect before accepting')",
+              rc8 != 0 and (res8 or {}).get("code") == "sync_hold_resolving"
+              and "resolves itself" in str((res8 or {}).get("message") or "")
+              and "inspect" not in str((res8 or {}).get("message") or "").lower(),
+              (rc8, res8))
+
+    # Sweep cold-import check: kick_all() with no hold imports ZERO loam_pr_accept/loam_worktree modules.
+    with AcceptLab("sweep_zero_imports") as lab:
+        p_sw = lab.py("""
+            import json, sys, loam_results
+            loam_results.kick_all()
+            print(json.dumps({
+                "pr_accept_imported": "loam_pr_accept" in sys.modules,
+                "worktree_imported": "loam_worktree" in sys.modules,
+            }))
+        """)
+        sw_j = json.loads(p_sw.stdout.strip().splitlines()[-1]) if p_sw.returncode == 0 else {}
+        check("Part 3: clear 5-minute sweep imports neither loam_pr_accept nor loam_worktree",
+              p_sw.returncode == 0 and sw_j == {"pr_accept_imported": False, "worktree_imported": False},
+              (p_sw.returncode, sw_j, p_sw.stderr[-200:]))
+
+    # R7_m7: 4xx response when origin/main ALREADY moved to tree == T MUST NOT clear hold!
+    with _fresh_pr("r7_m7_4xx_origin_is_T") as lab:
+        # After PUT actually merges (origin moves to T), fake stale GET /pulls/7 saying merged=False!
+        lab.set_state(lambda s: s.__setitem__("faults", [
+            {"method": "PUT", "match": r"pulls/7/merge", "do": "then_status", "arg": 405,
+             "body": {"message": "Pull Request is not mergeable"},
+             "post_hook": lab.write_hook("stale_unmerged", f"""
+import json
+p = {str(lab.state_path)!r}
+s = json.loads(open(p).read())
+s["faults"].append({{"method": "GET", "match": r"pulls/7$", "do": "then_body", "times": 1, "body": {{"merged": False, "state": "open"}}}})
+open(p, "w").write(json.dumps(s))
+""")},
+        ]))
+        rc, res, _, _ = lab.accept()
+        check("R7_m7: 4xx response when origin/main already has tree == T keeps hold as merge_uncertain",
+              rc != 0 and (res or {}).get("state") == "merge_uncertain" and lab.hold() is not None,
+              (rc, res, lab.hold()))
+
+    # R7_m8: draft PR refused pre-merge as draft.
+    with _fresh_pr("r7_m8_draft") as lab:
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("draft", True))
+        rc, res, _, _ = lab.accept()
+        check("R7_m8: draft PR refused pre-merge as draft with zero merges",
+              rc != 0 and (res or {}).get("code") == "draft" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m12: second accept_enabled() check right before merge catches switch flipped OFF mid-run!
+    with _fresh_pr("r7_m12_second_switch") as lab:
+        flip_hook = lab.write_hook("flip_off", f"""
+p = {str(lab.cfg)!r}
+open(p, "w").write(open(p).read().replace("accept_enabled = true", "accept_enabled = false"))
+""")
+        # Fire on the 2nd GET /pulls/7 (pre-merge recheck): 1st GET passes normally, 2nd triggers flip_off!
+        lab.set_state(lambda s: s.__setitem__("faults", [
+            {"method": "GET", "match": r"pulls/7$", "do": "none", "times": 1},
+            {"method": "GET", "match": r"pulls/7$", "do": "none", "times": 1, "post_hook": flip_hook},
+        ]))
+        rc, res, _, _ = lab.accept()
+        check("R7_m12: accept_enabled flipped OFF before merge refused at second switch check with zero merges",
+              rc != 0 and (res or {}).get("code") == "accept_disabled" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m13: Bot opener with clean login (no '[bot]' suffix) refused via user.type == 'Bot'!
+    with _fresh_pr("r7_m13_bot_type") as lab:
+        lab.set_state(lambda s: s["prs"]["7"].update({"opener": "ci-helper", "opener_type": "Bot"}))
+        rc, res, _, _ = lab.accept()
+        check("R7_m13: opener with clean login and user.type=Bot refused pre-merge as bot_opener",
+              rc != 0 and (res or {}).get("code") == "bot_opener" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m14: file-count completeness (pr.changed_files != len(compare.files)) refused as too_large.
+    with _fresh_pr("r7_m14_file_count") as lab:
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("overrides", {"changed_files": 2}))
+        rc, res, _, _ = lab.accept()
+        check("R7_m14: mismatched changed_files count refused pre-merge as too_large",
+              rc != 0 and (res or {}).get("code") == "too_large" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m23: workflow run conclusion != success while all required jobs succeeded refused as checks_pending.
+    with _fresh_pr("r7_m23_run_concl") as lab:
+        h = lab.head()
+        lab.set_state(lambda s: s.__setitem__("runs", {h: [
+            {"id": 601, "path": ".github/workflows/checks.yml", "event": "pull_request", "head_sha": h,
+             "status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+        ]}))
+        rc, res, _, _ = lab.accept()
+        check("R7_m23: workflow run with conclusion=cancelled while jobs pass refused as checks_pending",
+              rc != 0 and (res or {}).get("code") == "checks_pending" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m28: PR targeting non-main base branch refused pre-merge as base_not_main.
+    with _fresh_pr("r7_m28_base_ref") as lab:
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("base_ref", "develop"))
+        rc, res, _, _ = lab.accept()
+        check("R7_m28: PR targeting develop instead of main refused pre-merge as base_not_main",
+              rc != 0 and (res or {}).get("code") == "base_not_main" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m38 & R7_m39: removed non-empty binary (patch=None) and modified binary (patch=None) refused as binary_or_incomplete.
+    with AcceptLab("r7_m38_rm_bin") as lab:
+        lab.main_commit({"docs/bin.dat": b"\x00\x01\x02\x03"})
+        lab.fork_from()
+        lab.fork_commit(rm=["docs/bin.dat"])
+        lab.open_pr()
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("R7_m38: removing non-empty binary file (patch=None) refused pre-merge as binary_or_incomplete",
+              rc != 0 and (res or {}).get("code") == "binary_or_incomplete" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    with AcceptLab("r7_m39_mod_bin") as lab:
+        lab.main_commit({"docs/bin.dat": b"\x00\x01\x02\x03"})
+        lab.fork_from()
+        lab.fork_commit({"docs/bin.dat": b"\x00\x01\x02\x04"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("R7_m39: modifying binary file (patch=None) refused pre-merge as binary_or_incomplete",
+              rc != 0 and (res or {}).get("code") == "binary_or_incomplete" and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m10: chain rename (a->b, c->a) keeps manifest['deleted'] disjoint from added_or_mod.
+    blob_a, blob_c = "a" * 40, "c" * 40
+    ok_ch, _, _, man_ch = pa.check_pr_files_and_modes(
+        [
+            {"filename": "docs/b.txt", "previous_filename": "docs/a.txt", "status": "renamed", "changes": 0, "patch": None},
+            {"filename": "docs/a.txt", "previous_filename": "docs/c.txt", "status": "renamed", "changes": 0, "patch": None},
+        ],
+        {"docs/b.txt": {"mode": "100644", "sha": blob_a}, "docs/a.txt": {"mode": "100644", "sha": blob_c}},
+        {"docs/a.txt": {"mode": "100644", "sha": blob_a}, "docs/c.txt": {"mode": "100644", "sha": blob_c}},
+    )
+    check("R7_m10: chain rename keeps manifest['deleted'] disjoint from added_or_mod",
+          ok_ch and "docs/a.txt" not in man_ch["deleted"] and "docs/c.txt" in man_ch["deleted"],
+          (ok_ch, man_ch.get("deleted")))
+
+    # R7_m30: per-install harness path refused even when .git/info/exclude is empty!
+    with AcceptLab("r7_m30_harness_no_excl") as lab:
+        (lab.canon / ".git/info/exclude").write_text("", encoding="utf-8")
+        lab.fork_from()
+        lab.fork_commit({"app/CLAUDE.md": "injected\n"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("R7_m30: harness path refused via check_pr_files_and_modes even with empty .git/info/exclude",
+              rc != 0 and (res or {}).get("code") == "touches_local_ignored_path"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # R7_m34: mergeable=False fast-fails at first snapshot as conflict with zero compare/ calls!
+    with _fresh_pr("r7_m34_mergeable_false") as lab:
+        lab.set_state(lambda s: s["prs"]["7"].__setitem__("overrides", {"mergeable": False, "mergeable_state": "dirty"}))
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        cmp_calls = [c for c in lab.calls() if "compare/" in c]
+        check("R7_m34: mergeable=False fast-fails at snapshot as conflict before compare/",
+              rc != 0 and (res or {}).get("state") == "needs_update" and (res or {}).get("code") == "conflict"
+              and len(cmp_calls) == 0 and len(lab.state().get("merges") or []) == 0,
+              (rc, res, cmp_calls))
+
+    # R7_m37: untracked symlink directory blocking parent path caught by parent lstat (not leaf lstat)!
+    with AcceptLab("r7_m37_symlink_parent") as lab:
+        outside_dir = lab.dir / "outside_target"
+        outside_dir.mkdir()
+        os.symlink(str(outside_dir), lab.canon / "notes")
+        lab.fork_from()
+        lab.fork_commit({"notes/todo.txt": "hi\n"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("R7_m37: untracked symlink directory blocking parent path refused pre-merge",
+              rc != 0 and (res or {}).get("code") == "touches_local_ignored_path"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+
 def main() -> int:
     groups = [
-        test_timeouts,
+        test_seventh_review_protections,
         test_kill_at_every_critical_line,
         test_hold_lifecycle_and_recoveries,
         test_tree_matrix_and_single_merge_base,
@@ -1147,6 +1608,7 @@ def main() -> int:
         test_happy_path_lock_and_pre_merge_hold,
         test_parser_deny_checks_and_contributor_text_isolation,
         test_ordinary_install_and_switch_boundary,
+        test_timeouts,
     ]
     # Prime the shared read-only template repo once before fanning out across cores.
     from pr_accept_lab import _session_assets
