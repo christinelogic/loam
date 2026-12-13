@@ -72,7 +72,7 @@ _INERT_GIT_CONFIG_ARGS = (
     "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
     "-c", "core.sshCommand=/bin/false", "-c", "core.autocrlf=false",
     "-c", "core.attributesFile=/dev/null", "-c", "core.quotePath=false",
-    "-c", "diff.external=", "-c", "diff.mnemonicPrefix=false",
+    "-c", "diff.mnemonicPrefix=false",
     "-c", "protocol.ext.allow=never",
     "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.process=",
 )

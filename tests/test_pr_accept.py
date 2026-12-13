@@ -258,14 +258,31 @@ try:
     check("verify_github_checks refuses missing/pending required check",
           not ok and code == "checks_pending", (ok, code))
 
-    # 4. Inert git ignores poisoned repo .git/config (sshCommand, fsmonitor, hooksPath)
-    _, poison_repo = _init_repo_pair("poison-git")
+    # 4. Inert git ignores poisoned repo .git/config (hooksPath post-merge, diff.external, fsmonitor, sshCommand)
+    poison_origin, poison_repo = _init_repo_pair("poison-git")
     marker = TMP / "poison-ran.txt"
+    hook_dir = TMP / "poison-hooks"
+    hook_dir.mkdir(exist_ok=True)
+    post_merge = hook_dir / "post-merge"
+    post_merge.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+    post_merge.chmod(0o755)
+    _git(poison_repo, "config", "core.hooksPath", str(hook_dir))
     _git(poison_repo, "config", "core.fsmonitor", f"sh -c 'touch {marker}'")
     _git(poison_repo, "config", "core.sshCommand", f"sh -c 'touch {marker}'")
-    pa._inert_git(poison_repo, "rev-parse", "HEAD")
+    _git(poison_repo, "config", "diff.external", f"sh -c 'touch {marker}'")
+    # Advance poison_origin/main by 1 commit so merge --ff-only actually fast-forwards
+    # (which WOULD run the poisoned post-merge hook if core.hooksPath weren't overridden!)
+    _push_squash_to_origin(
+        poison_origin, _git(poison_repo, "rev-parse", "main"),
+        files={"p.txt": (b"x\n", "100644")},
+        author_name="Sam", author_email="sam@example.invalid",
+        title="Advance", message="Advance",
+    )
     pa._fetch_origin_main(poison_repo)
-    check("inert git + fetch_origin_main ignore poisoned fsmonitor & sshCommand",
+    pa._inert_git(poison_repo, "merge", "--ff-only", "--quiet", "origin/main")
+    pa._inert_git(poison_repo, "diff-tree", "-p", "--no-ext-diff", "--no-textconv", "HEAD~1", "HEAD")
+    pa._inert_git(poison_repo, "status", "--porcelain")
+    check("inert git + fetch_origin_main ignore poisoned hooksPath, diff.external, fsmonitor & sshCommand",
           not marker.exists(), marker.exists())
 
     # 5. Pull-request project refused (Finding 13)

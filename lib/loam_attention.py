@@ -98,26 +98,35 @@ def _normalize_target(to: str | None) -> str | None:
 def recipient_of(record: dict, people: list[str] | None = None) -> str | None:
     """Which awake persona hears ``record``: its explicit ``to`` target while
     that agent is awake, else the current system persona."""
-    people = awake() if people is None else people
     target = _normalize_target(record.get("to"))
-    if target and target in people:
-        return target
-    mine = chosen()
-    if mine and mine in people:
-        return mine
-    return default_persona(people)
+    if target:
+        roster = awake() if people is None else people
+        if target in roster:
+            return target
+    return persona()
 
 
 def recipients(records: list[dict]) -> set[str]:
     """Every awake persona that has at least one record in ``records``."""
     if not records:
         return set()
-    people = awake()
+    people: list[str] | None = None
+    sys_who: str | None = None
+    has_sys = False
     out: set[str] = set()
     for record in records:
-        who = recipient_of(record, people)
-        if who:
-            out.add(who)
+        target = _normalize_target(record.get("to"))
+        if target:
+            if people is None:
+                people = awake()
+            if target in people:
+                out.add(target)
+                continue
+        if not has_sys:
+            sys_who = persona()
+            has_sys = True
+        if sys_who:
+            out.add(sys_who)
     return out
 
 
