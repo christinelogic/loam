@@ -2761,8 +2761,10 @@ def run_inner(project: eng.Project, job_id: str) -> int:
     # Write is. Raised around a probe first, because a job whose wall does not
     # hold must not run without one.
     if not probe_seconds():
-        why = wt.wall_check(project, record, p["dir"],
-                            handoff_seal=bool(handoff_gid and not lands_by_pr(project)))
+        want_handoff_wall = bool(handoff_gid and not lands_by_pr(project))
+        why = (wt.wall_check(project, record, p["dir"], handoff_seal=True)
+               if want_handoff_wall
+               else wt.wall_check(project, record, p["dir"]))
         if why:
             loam_lock._release(tree_handle)  # noqa: SLF001
             free_slot()
@@ -2954,13 +2956,15 @@ def run_inner(project: eng.Project, job_id: str) -> int:
     plugin_words = "" if is_handoff else contributions.lane_prompt("engineer")
     lane_mcp_servers = {} if is_handoff else contributions.lane_servers("engineer")
     # Non-Claude platform sessions receive the platform instructions and write boundaries
-    # at launch.
+    # at launch. `wall_script` already locks brief.md and accepted-contribution.json
+    # read-only inside every real wall, so ordinary calls keep their original signature.
     protect, platform_dirs = platform_walls(project, runtime, tree, workdir)
-    if p["brief"].is_file():
-        protect = [*protect, p["brief"]]
     grant_marker = p["dir"] / "accepted-contribution.json"
-    if grant_marker.is_file():
-        protect = [*protect, grant_marker]
+    if is_handoff:
+        if p["brief"].is_file():
+            protect = [*protect, p["brief"]]
+        if grant_marker.is_file():
+            protect = [*protect, grant_marker]
     if runtime == "claude":
         plugin_mcp = None if is_handoff else contributions.lane_mcp_file("engineer")
         if plugin_mcp:
@@ -3004,10 +3008,11 @@ def run_inner(project: eng.Project, job_id: str) -> int:
         if not project.platform:
             protect = [tree / name for name in agy_job.HARNESS
                        if (tree / name).exists() and not wt.tracked(tree, name)]
-            if p["brief"].is_file():
-                protect.append(p["brief"])
-            if grant_marker.is_file():
-                protect.append(grant_marker)
+            if is_handoff:
+                if p["brief"].is_file():
+                    protect.append(p["brief"])
+                if grant_marker.is_file():
+                    protect.append(grant_marker)
 
         def agy_argv(model: str | None, effort, text: str = prompt) -> list[str]:
             """The walled command line for one Antigravity attempt: the
@@ -3018,8 +3023,10 @@ def run_inner(project: eng.Project, job_id: str) -> int:
                 model=model, effort=effort,
                 extra_dirs=[*([] if is_handoff else platform_dirs), *vault_dirs,
                             *([paths(project, continue_job)["dir"]] if resume_from else [])])
-            return wt.walled(project, record, p["dir"], line, protect=protect,
-                             handoff_seal=is_handoff)
+            if is_handoff:
+                return wt.walled(project, record, p["dir"], line, protect=protect,
+                                 handoff_seal=True)
+            return wt.walled(project, record, p["dir"], line, protect=protect)
         argv = agy_argv(job_model, job_effort)
     elif on_opencode:
         instructions = opencode_job.instructions(workdir, platform=project.platform)
@@ -3034,24 +3041,33 @@ def run_inner(project: eng.Project, job_id: str) -> int:
         if not project.platform:
             protect = [tree / name for name in opencode_job.HARNESS
                        if (tree / name).exists() and not wt.tracked(tree, name)]
-            if p["brief"].is_file():
-                protect.append(p["brief"])
-            if grant_marker.is_file():
-                protect.append(grant_marker)
+            if is_handoff:
+                if p["brief"].is_file():
+                    protect.append(p["brief"])
+                if grant_marker.is_file():
+                    protect.append(grant_marker)
         job_model, job_effort = opencode_job.resolve_model(job_model, job_effort)
         if choice.get("model") is None and job_model:
             choice["model"] = job_model
 
         def oc_command_for_port(port: int) -> list[str]:
+            if is_handoff:
+                return wt.walled(project, record, p["dir"],
+                                 opencode_job.serve_argv(port), protect=protect,
+                                 handoff_seal=True)
             return wt.walled(project, record, p["dir"],
-                             opencode_job.serve_argv(port), protect=protect,
-                             handoff_seal=is_handoff)
+                             opencode_job.serve_argv(port), protect=protect)
         argv = []
     else:
         # `protect` only when a platform job on another CLI has some: every
         # other job's wall is raised by the call it always was.
-        argv = (wt.walled(project, record, p["dir"], argv, protect=protect, handoff_seal=is_handoff)
-                if protect or is_handoff else wt.walled(project, record, p["dir"], argv))
+        if is_handoff:
+            argv = wt.walled(project, record, p["dir"], argv, protect=protect,
+                             handoff_seal=True)
+        elif protect:
+            argv = wt.walled(project, record, p["dir"], argv, protect=protect)
+        else:
+            argv = wt.walled(project, record, p["dir"], argv)
     os.environ.update(wt.wall_env())
     # Record the engine and model actually passed to the provider.
     if not probe:

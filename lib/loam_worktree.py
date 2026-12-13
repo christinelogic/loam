@@ -1244,12 +1244,12 @@ def wall_script(project: eng.Project, record: dict, job_dir: Path,
     for i, path in enumerate(paths["rw"]):
         steps += place(offset + i, path)
 
-    # Always lock brief.md read-only inside the wall so a job can never rewrite
-    # its own frontmatter (including `accepted_grant`).
+    # Always lock brief.md and accepted-contribution.json read-only inside the
+    # wall so a job can never rewrite its own frontmatter or grant pointer.
     all_protect = list(protect)
-    brief_path = job_dir / "brief.md"
-    if brief_path.exists() and brief_path not in all_protect:
-        all_protect.append(brief_path)
+    for ro_job_file in (job_dir / "brief.md", job_dir / "accepted-contribution.json"):
+        if ro_job_file.exists() and ro_job_file not in all_protect:
+            all_protect.append(ro_job_file)
     for path in all_protect:
         if path.exists():
             steps += read_only(path)
@@ -1371,8 +1371,9 @@ def wall_check(project: eng.Project, record: dict, job_dir: Path,
     probe = (f"touch {_q(str(tree / '.loam-wall-probe'))} && "
              f"rm {_q(str(tree / '.loam-wall-probe'))} && "
              f"! touch {_q(str(canonical(project) / '.loam-wall-probe'))} 2>/dev/null")
-    out = subprocess.run(walled(project, record, job_dir, ["sh", "-c", probe],
-                                handoff_seal=handoff_seal),
+    probe_argv = (walled(project, record, job_dir, ["sh", "-c", probe], handoff_seal=True)
+                  if handoff_seal else walled(project, record, job_dir, ["sh", "-c", probe]))
+    out = subprocess.run(probe_argv,
                          capture_output=True, text=True, check=False,
                          env={**os.environ, **wall_env()}, timeout=60)
     if out.returncode == 0:
@@ -2886,7 +2887,11 @@ def _prepare(project, repo, tree, branch, message, result, say, record, want,
         + (" (untrusted allowlist seal)" if use_untrusted else "")
         + ("" if locked else ", outside the live lock"))
     with timed_add(result, step):
-        passed, command, out_text = run_tests(project, tree, untrusted=use_untrusted)
+        passed, command, out_text = (
+            run_tests(project, tree, untrusted=True)
+            if use_untrusted
+            else run_tests(project, tree)
+        )
     timed_out = passed is False and is_test_timeout(out_text)
     result["test"] = {"command": command, "passed": passed, "tail": out_text,
                       "tree": which, **({"timed_out": True} if timed_out else {})}
@@ -2908,7 +2913,11 @@ def _prepare(project, repo, tree, branch, message, result, say, record, want,
         # tested now, and only now that the merge has failed.
         say("landing: the merge fails its tests; testing the branch alone")
         with timed_add(result, "branch_tests"):
-            b_passed, b_command, b_out = run_tests(project, tree, untrusted=use_untrusted)
+            b_passed, b_command, b_out = (
+                run_tests(project, tree, untrusted=True)
+                if use_untrusted
+                else run_tests(project, tree)
+            )
         if b_passed is False and is_test_timeout(b_out):
             # Preserve the real merge failure instead of burying it under a
             # branch-check timeout.
