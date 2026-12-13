@@ -26,6 +26,6 @@ If nothing like this has come up, you do not know them well enough yet. Keep tal
 
 **Their material from the first screen.** Never sample data. Ask only what you need to make it true to them: what goes in it on day one, and when they would open it. If it needs their real things, get them before you build.
 
-**Then build it**, as `loam-building-a-plugin` says, and put it where they will meet it tomorrow.
+**Then build it**, with `loam-designing-an-app` for the craft and `loam-building-a-plugin` for the plumbing, and put it where they will meet it tomorrow.
 
 What you say and when is yours. If they arrive knowing what they want, none of this applies: build that.
