@@ -100,15 +100,16 @@ def kick_for(job_id: str) -> str | None:
     return kick(str(record["persona"]))
 
 
-def _sync_hold_present() -> bool:
-    """True iff the canonical checkout has a standing `.git/loam-sync-hold.json`.
+def _sync_hold_path() -> Path | None:
+    """Return the standing `.git/loam-sync-hold.json` path if present, else None.
 
     Uses only `loam_config` + `Path` (already loaded) so a clear sweep does
     not import `loam_pr_accept` or its dependency tree on every 5-minute run.
     """
     git_entry = lc.ROOT / ".git"
     if git_entry.is_dir():
-        return (git_entry / "HEAD").is_file() and (git_entry / "loam-sync-hold.json").is_file()
+        hold = git_entry / "loam-sync-hold.json"
+        return hold if ((git_entry / "HEAD").is_file() and hold.is_file()) else None
     if git_entry.is_file():
         try:
             first = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
@@ -116,10 +117,15 @@ def _sync_hold_present() -> bool:
                 gd = Path(first[7:].strip())
                 if not gd.is_absolute():
                     gd = (lc.ROOT / gd).resolve()
-                return gd.is_dir() and (gd / "HEAD").is_file() and (gd / "loam-sync-hold.json").is_file()
+                hold = gd / "loam-sync-hold.json"
+                return hold if (gd.is_dir() and (gd / "HEAD").is_file() and hold.is_file()) else None
         except (OSError, IndexError):
             pass
-    return False
+    return None
+
+
+def _sync_hold_present() -> bool:
+    return _sync_hold_path() is not None
 
 
 def kick_all() -> dict:
@@ -129,15 +135,43 @@ def kick_all() -> dict:
     # Any standing PR carry-over sync hold (e.g. an accept killed after the
     # merge call or left uncertain by a 5xx/timeout) is resolved here on the
     # 5-minute sweep; with no hold file this checks only `.git/HEAD` and the
-    # hold file with zero extra imports and zero network I/O.
-    try:
-        if _sync_hold_present():
+    # hold file with zero extra imports and zero network I/O. If the resolver
+    # raises unexpectedly while a hold stands, tell once per hold (Q2-b).
+    hold_path = _sync_hold_path()
+    if hold_path is not None:
+        try:
             import loam_offline  # noqa: PLC0415
             if not loam_offline.offline():
                 import loam_pr_accept  # noqa: PLC0415
                 loam_pr_accept.resolve_hold()
-    except Exception:  # noqa: BLE001 -- the sweep goes on without it
-        pass
+        except Exception as exc:  # noqa: BLE001 -- tell once per hold, then sweep continues
+            try:
+                import json  # noqa: PLC0415
+                import loam_attention  # noqa: PLC0415
+                created = ""
+                try:
+                    raw = json.loads(hold_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        cand = str(raw.get("created_at") or "").strip()[:32]
+                        if re.fullmatch(r"[A-Za-z0-9_.:-]+", cand):
+                            created = cand
+                except (OSError, ValueError):
+                    pass
+                try:
+                    mtime_tag = str(int(hold_path.stat().st_mtime))
+                except OSError:
+                    mtime_tag = "unknown"
+                key_tag = created or mtime_tag
+                err_name = type(exc).__name__
+                loam_attention.tell(
+                    f"PR sync hold resolver raised {err_name} during the 5-minute sweep; "
+                    f"canonical landings remain blocked until inspected (bin/loam-accept-pr --inspect-hold).",
+                    by="loam-results",
+                    key=f"pr-sync-hold-error:{key_tag}",
+                    detail=f"hold={hold_path}\nerror={err_name}",
+                )
+            except Exception:  # noqa: BLE001 -- never break the sweep
+                pass
     # And the system persona, when a fact about the system waits for it
     # (lib/loam_attention.py): the same drain hears both.
     try:

@@ -1367,10 +1367,10 @@ def test_seventh_review_protections() -> None:
               and thanks_n == 1 and res_inner.get("comment_id") is not None and not res_inner.get("comment_error"),
               (rc_k, rc_r, res_r, thanks_n))
 
-    # F6: patch encoding refusals (U+FFFD, lone CR, raw NUL, hidden bidi/ZW) + clean CRLF allowed + late NUL (^@) blob check.
+    # F6 + Q1-a: patch encoding refusals (U+FFFD, lone CR, raw NUL, hidden bidi/ZW, CR/CRLF) + late NUL (^@) blob check.
     for lbl, bad_patch, want_code in (
         ("ufffd", "@@ -0,0 +1 @@\n+caf\ufffd bad", "unsupported_patch_encoding"),
-        ("lone_cr", "@@ -0,0 +1,2 @@\n+visible = 1\rhidden = 2\n+ok", "unsupported_patch_encoding"),
+        ("lone_cr", "@@ -0,0 +1,2 @@\n+visible = 1\rhidden = 2\n+ok", "crlf_line_endings"),
         ("raw_nul", "@@ -0,0 +1 @@\n+a\x00b", "unsupported_patch_encoding"),
         ("bidi_patch", "@@ -0,0 +1 @@\n+x = '\u202eadmin'", "hidden_unicode_content"),
     ):
@@ -1381,13 +1381,16 @@ def test_seventh_review_protections() -> None:
                   rc != 0 and (res or {}).get("code") == want_code and len(lab.state().get("merges") or []) == 0,
                   (rc, res))
 
-    with AcceptLab("f6_crlf_ok") as lab:
+    with AcceptLab("q1a_crlf_script_refused") as lab:
         lab.fork_from()
-        lab.fork_commit({"docs/crlf.txt": b"one\r\ntwo\r\n"})
+        lab.fork_commit({"scripts/run.sh": b"#!/bin/sh\r\nset -e\r\necho hi\r\nexit 0\r\n"})
         lab.open_pr()
-        rc, res, _, _ = lab.accept()
-        check("F6: clean CRLF file lands without false refusal",
-              rc == 0 and (res or {}).get("state") == "landed", (rc, res))
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("Q1-a: 4-line CRLF shell script refused pre-merge as crlf_line_endings with actionable message",
+              rc != 0 and (res or {}).get("code") == "crlf_line_endings"
+              and "convert files to LF" in str((res or {}).get("message") or "")
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
 
     with AcceptLab("f6_late_nul") as lab:
         lab.fork_from()
@@ -1599,8 +1602,154 @@ open(p, "w").write(open(p).read().replace("accept_enabled = true", "accept_enabl
               (rc, res))
 
 
+def test_eighth_review_protections():
+    """Eighth-review invariants: Q1-a (ESC ^[, invisible chars, tab in filename),
+    Q2-a (no silent ff in _check_canonical_ready), Q2-b (sweep missing gh + exception tell),
+    shallow canonical refusal, and Q3-b local-git landed commit verification."""
+    # Q1-a: GitHub encodes ESC (\x1b) as `^[` in JSON patches — caught via raw blob check!
+    with AcceptLab("q1a_esc_caret") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/ansi.txt": b"safe\x1b[31mred\n"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept(digest="a" * 64)
+        check("Q1-a: raw ESC (rendered as ^[ in JSON patch) caught via blob check with zero merges",
+              rc != 0 and (res or {}).get("code") == "unsupported_patch_encoding"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    with AcceptLab("q1a_literal_caret_bracket_ok") as lab:
+        lab.fork_from()
+        lab.fork_commit({"docs/regex.py": "PAT = r'^[a-z]+'\n"})
+        lab.open_pr()
+        rc, res, _, _ = lab.accept()
+        check("Q1-a: literal ASCII regex '^[a-z]+' with no ESC byte lands cleanly",
+              rc == 0 and (res or {}).get("state") == "landed", (rc, res))
+
+    # Q1-a: reviewer's invisible/control characters + tab in filename all refused cleanly!
+    invis_cases = [
+        ("bs", "\x08"), ("ff", "\x0c"), ("nel", "\u0085"), ("shy", "\u00ad"),
+        ("lsep", "\u2028"), ("hangul", "\u3164"), ("vs16", "\ufe0f"), ("iss", "\u206a"), ("mvs", "\u180e"),
+    ]
+    invis_failed = []
+    for lbl, ch in invis_cases:
+        ok_c, code_c, _, _ = pa.check_pr_files_and_modes(
+            [{"filename": "docs/a.txt", "status": "added", "changes": 1, "patch": f"@@ -0,0 +1 @@\n+x{ch}y\n"}],
+            {"docs/a.txt": {"mode": "100644", "sha": "1" * 40}}, {},
+        )
+        if ok_c:
+            invis_failed.append((lbl, code_c))
+    ok_tab, code_tab, _, _ = pa.check_pr_files_and_modes(
+        [{"filename": "docs/a\tb.txt", "status": "added", "changes": 1, "patch": "@@ -0,0 +1 @@\n+ok\n"}],
+        {"docs/a\tb.txt": {"mode": "100644", "sha": "1" * 40}}, {},
+    )
+    check("Q1-a: all 9 reviewer invisible/control chars refused & tab in filename refused as unsupported_filename",
+          invis_failed == [] and (not ok_tab) and code_tab == "unsupported_filename",
+          (invis_failed, ok_tab, code_tab))
+
+    # Q2-a (p87_silent_ff): _check_canonical_ready MUST NOT silently fast-forward an unverified
+    # foreign commit when wt.canonical_ready's fetch fails (GIT_ALLOW_PROTOCOL=https) and engine's succeeds!
+    with AcceptLab("q2a_p87_no_silent_ff") as lab:
+        lab.fork_from(lab.base)
+        lab.fork_commit({"docs/clean_pr.txt": "clean\n"})
+        lab.open_pr()
+        old_local = lab.local_main()
+        # Push a foreign commit directly to origin/main without syncing canonical!
+        tmp_push = lab.dir / "foreign_push"
+        subprocess.run(["git", "clone", "-q", str(lab.origin), str(tmp_push)], check=True)
+        subprocess.run(["git", "-C", str(tmp_push), "config", "user.name", "Foreign"], check=True)
+        subprocess.run(["git", "-C", str(tmp_push), "config", "user.email", "f@example.com"], check=True)
+        (tmp_push / "docs/foreign_unverified.txt").write_text("foreign\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp_push), "add", "docs/foreign_unverified.txt"], check=True)
+        subprocess.run(["git", "-C", str(tmp_push), "commit", "-q", "-m", "foreign push"], check=True)
+        subprocess.run(["git", "-C", str(tmp_push), "push", "-q", "origin", "main"], check=True)
+        # Run carry_over_pr with GIT_ALLOW_PROTOCOL=https so wt.canonical_ready's fetch fails
+        # while _fetch_origin_main's explicit allow_protocol="https:ssh:file" succeeds!
+        rc, res, _, _ = lab.accept(env=lab.env(GIT_ALLOW_PROTOCOL="https"))
+        after_local = lab.local_main()
+        foreign_present = (lab.canon / "docs/foreign_unverified.txt").exists()
+        # Control: ordinary landing gate (wt.sync_with_origin) DOES absorb it and emits remote_ff_unverified once!
+        ctl_j = lab.landing_gate()
+        facts_ctl = lab.facts()
+        check("Q2-a (p87): engine refuses origin_main_moved without silent ff; landing gate absorbs & tells remote_ff_unverified",
+              rc != 0 and (res or {}).get("code") == "origin_main_moved"
+              and after_local == old_local and not foreign_present
+              and len(lab.state().get("merges") or []) == 0
+              and ctl_j.get("ready") is True and (lab.canon / "docs/foreign_unverified.txt").exists()
+              and any("remote_ff_unverified" in str(f.get("fact") or "") for f in facts_ctl),
+              (rc, res, after_local == old_local, foreign_present, ctl_j, facts_ctl))
+
+    # Q2-b (p83_sweep_env): kick_all() with PATH lacking `gh` does NOT swallow into silent wedge;
+    # sets overdue=True past bound and tells once! AND forced resolve_hold exception tells once per hold!
+    import shutil as _shutil
+    with _fresh_pr("q2b_p83_no_gh_and_exc") as lab:
+        lab.fault("PUT", r"pulls/7/merge", "status", arg=502)
+        lab.accept()
+        # Backdate hold past deadline so overdue triggers immediately!
+        h = lab.hold()
+        assert h is not None
+        h["resolve_deadline_epoch"] = int(time.time()) - 30
+        h["created_epoch"] = int(time.time()) - 700
+        (lab.canon / ".git/loam-sync-hold.json").write_text(json.dumps(h), encoding="utf-8")
+        # 1. Run kick_all() with PATH containing ONLY git (NO gh binary anywhere on PATH!)
+        nogh_bin = lab.dir / "nogh_bin"
+        nogh_bin.mkdir(exist_ok=True)
+        for tool in ("git", "python3", "sh"):
+            src = _shutil.which(tool)
+            if src:
+                os.symlink(src, nogh_bin / tool)
+        p_nogh = lab.py(f"""
+            import os, loam_results
+            os.environ["PATH"] = {str(nogh_bin)!r}
+            loam_results.kick_all()
+        """)
+        h_after_nogh = lab.hold()
+        facts_nogh = lab.facts()
+        # 2. Force resolve_hold() to raise an unexpected exception inside kick_all() -> tells ONCE per hold!
+        p_exc = lab.py("""
+            import loam_pr_accept as pa, loam_results
+            def _boom(**kw):
+                raise RuntimeError("injected resolver crash")
+            pa.resolve_hold = _boom
+            loam_results.kick_all()
+            loam_results.kick_all()
+        """)
+        facts_exc = [f for f in lab.facts() if "pr-sync-hold-error:" in str(f.get("key") or "")]
+        check("Q2-b (p83): missing gh sets overdue & tells; forced resolve_hold exception tells once per hold",
+              p_nogh.returncode == 0 and (h_after_nogh or {}).get("overdue") is True
+              and any("github_unreachable" in str(f.get("key") or "") for f in facts_nogh)
+              and p_exc.returncode == 0 and len(facts_exc) == 1
+              and "injected" not in str(facts_exc[0]),
+              (p_nogh.returncode, h_after_nogh, facts_nogh, p_exc.returncode, facts_exc))
+
+    # Shallow canonical checkout refused pre-merge as shallow_canonical!
+    with _fresh_pr("q2_shallow_canonical") as lab:
+        _shutil.rmtree(lab.canon)
+        subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{lab.origin}", str(lab.canon)], check=True)
+        rc, res, _, _ = lab.accept()
+        check("Part 4: shallow canonical checkout refused pre-merge as shallow_canonical with zero merges",
+              rc != 0 and (res or {}).get("code") == "shallow_canonical"
+              and len(lab.state().get("merges") or []) == 0,
+              (rc, res))
+
+    # Q3-b: verify_landed_commit_local validates real landed commit and rejects forged SHA / parent / tree!
+    with _fresh_pr("q3b_verify_local") as lab:
+        before = lab.local_main()
+        rc, res, _, _ = lab.accept()
+        sha = (res or {}).get("sha") or ""
+        tree = (res or {}).get("expected_tree_sha") or ""
+        ok_good = pa.verify_landed_commit_local(lab.canon, sha, before, tree)
+        ok_bad_sha = pa.verify_landed_commit_local(lab.canon, "a" * 40, before, tree)
+        ok_bad_parent = pa.verify_landed_commit_local(lab.canon, sha, "b" * 40, tree)
+        ok_bad_tree = pa.verify_landed_commit_local(lab.canon, sha, before, "c" * 40)
+        check("Q3-b: verify_landed_commit_local accepts genuine commit and rejects wrong SHA, parent, or tree",
+              rc == 0 and ok_good == (True, "ok") and ok_bad_sha == (False, "not_on_main")
+              and ok_bad_parent == (False, "parent_mismatch") and ok_bad_tree == (False, "tree_mismatch"),
+              (rc, ok_good, ok_bad_sha, ok_bad_parent, ok_bad_tree))
+
+
 def main() -> int:
     groups = [
+        test_eighth_review_protections,
         test_seventh_review_protections,
         test_kill_at_every_critical_line,
         test_hold_lifecycle_and_recoveries,

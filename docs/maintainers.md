@@ -206,16 +206,23 @@ foreign-authored commit and the push gate keeps zero carve-outs:
   colliding disk path in the canonical checkout (existing untracked file, existing
   directory where a file is created, or non-directory parent / symlinked parent), a
   binary (even with `changes == 0`), truncated, >250-commit, or oversized diff, a
-  malformed patch, an encoding-ambiguous patch (`U+FFFD`, raw NUL, lone CR — clean
-  CRLF allowed — or a late NUL past Git's 8 KB sniff window verified against the raw
-  git blob when `^@` appears in the patch), hidden or bidi Unicode in PR titles,
-  filenames, patches, or commit messages (refused identically by plugin and engine),
-  a changed or skip-CI PR title (`--expected-title`), a non-opener GitHub commit
-  author, or missing/mismatched DCO+CLA (skipping merge commits via one shared rule
-  in `lib/loam_pr_terms.py`) is refused before merge. Before calling GitHub's merge
-  API, `bin/loam-accept-pr` refreshes the canonical index stat cache
-  (`git update-index -q --refresh`) before checking tracked cleanliness, proves
-  `merge_base` is the unique merge base of `expected_main` and `expected_head_sha`
+  malformed patch, Windows CR/CRLF line endings (`crlf_line_endings`, refusing any
+  `\r` with an actionable message to convert files to LF), non-UTF-8 (`U+FFFD`),
+  raw NUL, non-printable control characters (`Cc` other than tab/LF, including ESC
+  `\x1b`), invisible/format/separator Unicode (`Cf`, `Zl`, `Zp`, `Cs`, `Co`, `Cn`,
+  non-ASCII `Zs`, Hangul/Mongolian/Braille fillers, and variation selectors) in PR
+  titles, filenames (which also refuse tab and LF), patches, or commit messages
+  (refused identically by plugin and engine, checking raw git blobs whenever `^@`
+  or `^[` appears in a JSON patch to catch late NUL past Git's 8 KB sniff window
+  and GitHub's ESC escape while permitting literal ASCII `^@`/`^[`), a changed or
+  skip-CI PR title (`--expected-title`), a non-opener GitHub commit author, or
+  missing/mismatched DCO+CLA (skipping merge commits via one shared rule in
+  `lib/loam_pr_terms.py`) is refused before merge. Before calling GitHub's merge
+  API, `bin/loam-accept-pr` refuses shallow canonical checkouts (`shallow_canonical`),
+  refreshes the canonical index stat cache (`git update-index -q --refresh`) before
+  checking tracked cleanliness, never silently fast-forwards behind `origin/main`
+  (`origin_main_moved` — foreign commits are absorbed and reported only through
+  `wt.sync_with_origin`), proves `merge_base` is the unique merge base of `expected_main` and `expected_head_sha`
   (complete PR commit list `<= 250` containing `expected_head_sha`, `merge_base`
   ancestor of `expected_main`, no listed PR commit an ancestor of `expected_main` —
   catching GitHub's stale `/pulls/N/commits` list when `main` already absorbed a PR
@@ -246,9 +253,13 @@ foreign-authored commit and the push gate keeps zero carve-outs:
   `state="merge_in_flight"`, recording `pid` and Linux `/proc/<pid>/stat` start
   ticks, zero contributor text). Direct accept and the 5-minute sweep
   (`loam_results.kick_all()`, which checks `.git/HEAD` and
-  `.git/loam-sync-hold.json` via `_sync_hold_present()` before importing
-  `loam_offline` or `loam_pr_accept`, importing zero extra modules when clear
-  and running `resolve_hold()` whenever online regardless of `kicks_enabled()`) both run the same idempotent `_settle_hold_locked()` in
+  `.git/loam-sync-hold.json` via `_sync_hold_path()` before importing
+  `loam_offline` or `loam_pr_accept`, importing zero extra modules when clear,
+  running `resolve_hold()` whenever online regardless of `kicks_enabled()`, and
+  emitting one deduplicated `pr-sync-hold-error:<created_at>` alert per hold if
+  `resolve_hold()` ever raises an unexpected exception; `_gh_api` catches `OSError`
+  so a missing `gh` binary keeps the hold waiting and triggers overdue alerts rather
+  than crashing) both run the same idempotent `_settle_hold_locked()` in
   fixed order: fetch and verify `origin/main` tip (sole parent `expected_main`,
   `tree == T`, resilient to stale `pr.merge_commit_sha`) -> fast-forward with
   `git merge --ff-only --no-overwrite-ignore` -> metadata check (code-only note on
@@ -284,16 +295,21 @@ foreign-authored commit and the push gate keeps zero carve-outs:
   writer, refuses resolving holds unless `--force-resolving` is explicitly passed,
   and writes `state="failed", code="hold_cleared_manually"` to `result_file` on a
   forced clear.
-- **Local-process trust boundary:** Any local process running as the install user
-  already shares the reading agent's local filesystem and loopback access; the
-  security boundary on Accept, Ask-changes, and Decline is the owner's live
-  Authelia session plus the root-owned `/etc/loam/loam.toml` switch. Plugin strips
-  read the job record before the sync hold (re-reconciling once across a finish
-  transition, without mutating job files on read), inspect `/proc/locks` read-only
-  to detect a live worker without acquiring its flock, derive display state from
-  live GitHub `merged` state together with the sync hold, job files, and local
-  `main` ancestry, never render an unverified late merge as released/landed, and
-  show an overdue alert when a resolving hold passes its wait bound.
+- **Local-process trust boundary & local-records-first strips:** Any local process
+  running as the install user already shares the reading agent's local filesystem
+  and loopback access; the security boundary on Accept, Ask-changes, and Decline is
+  the owner's live Authelia session plus the root-owned `/etc/loam/loam.toml`
+  switch. Reads carry both `head_sha` and the `diff_sha256` printed at the very end
+  of the served diff (rendered from the same atomic `compare` JSON as the digest,
+  reading `gh` as raw bytes), so tail-truncated diffs cannot count as read and
+  serving a new diff never re-binds an existing read. Result reconciliation verifies
+  `landed` commits against local git (`verify_landed_commit_local`: `main` ancestry,
+  sole parent, and tree SHA — never deleting genuine landed results on a stale
+  GitHub read). Plugin strips derive state local-records-first (standing hold, then
+  stored verified `landed` job, with GitHub's list only adding unrecorded external
+  merges), refresh once when a job turns terminal after the cache was filled,
+  inspect `/proc/locks` read-only without acquiring the worker flock, and claim a
+  notification only when the hold records a confirmed delivery for that code.
 - **Zero impact on ordinary installs:** No grant files, no wall changes, and no
   push-gate carve-outs exist. With `[feedback] accept_enabled` off, ordinary
   installs check only for `.git/loam-sync-hold.json` (stat-only, zero extra

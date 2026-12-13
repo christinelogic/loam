@@ -3,13 +3,15 @@
 
 - Canonical is always `wt.canonical(project)` (repo root, never `engineer/`); holds live
   only in the real gitdir (`wt.sync_hold_path`).
-- Single merge base & zero 3-way merges: pre-merge proves `merge_base` is the unique merge
-  base of `expected_main` and `expected_head_sha` (complete commits list <= 250, `head` in
-  PR commits, `merge_base <= expected_main`, no PR commit `<= expected_main`, every PR
-  commit has >=1 parent in PR or `<= merge_base`, and `merge_base` is reached from `head`),
-  refuses non-UTF-8/NUL/lone-CR/hidden-Unicode filenames or patches, checks disk collisions
-  and kind swaps, verifies `main` touched neither any PR path nor any parent dir of PR files,
-  self-checks `compute_tree_sha(main_tree) == expected_main^{tree}`, and computes tree `T`.
+- Single merge base & zero 3-way merges: pre-merge refuses shallow checkouts, proves
+  `merge_base` is the unique merge base of `expected_main` and `expected_head_sha` (complete
+  commits list <= 250, `head` in PR commits, `merge_base <= expected_main`, no PR commit
+  `<= expected_main`, every PR commit has >=1 parent in PR or `<= merge_base`, and
+  `merge_base` is reached from `head`), refuses CR/CRLF, non-UTF-8, non-printable controls,
+  and invisible/hidden Unicode in filenames or patches (verifying `^@`/`^[` against raw git
+  blobs), checks disk collisions and kind swaps, verifies `main` touched neither any PR path
+  nor any parent dir of PR files, self-checks `compute_tree_sha(main_tree) == expected_main^{tree}`,
+  and computes tree `T`.
 - One idempotent settle function (`_settle_hold_locked`) finishes every merge (direct and
   sweep): only wrong parent/tree on this PR's merge commit or `ff_failed` is terminal;
   order is verify -> fast-forward -> metadata -> thanks (bounded, never twice) -> result ->
@@ -20,14 +22,14 @@
 """
 from __future__ import annotations
 
-import argparse, base64, hashlib, json, os, re, stat, subprocess, time, tomllib
+import argparse, base64, hashlib, json, os, re, stat, subprocess, time, tomllib, unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import loam_config as lc, loam_engineer as eng, loam_lock, loam_pr_terms as pr_terms, loam_worktree as wt
+import loam_pr_terms as pr_terms
 
-MAIN = wt.MAIN
+MAIN = "main"
 DEFAULT_CONFIG_PATH = Path("/etc/loam/loam.toml")
 REQUIRED_WORKFLOW_PATH = ".github/workflows/checks.yml"
 DEFAULT_REQUIRED_CHECKS: tuple[str, ...] = ("Commit sign-off & CLA", "App tests (npm test)", "Runtime tests (tests/run-all)")
@@ -39,7 +41,7 @@ LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 NOREPLY_LOGIN_RE = re.compile(r"^(?:\d+\+)?([a-z0-9-]+)@users\.noreply\.github\.com$", re.IGNORECASE)
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 SKIP_CI_RE = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|skip-checks\s*:\s*(?:true|yes)", re.IGNORECASE)
-_HIDDEN_UNICODE_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+_INVISIBLE_CP = frozenset({0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180E, 0x180F, 0x2800, 0x3164, 0xFFA0})
 MAX_PR_FILES, MAX_PR_COMMITS, MAX_PR_PATCH_BYTES = 300, 250, 400 * 1024
 GITHUB_TIMEOUT_S, THANKS_TIMEOUT_S, INERT_GIT_TIMEOUT_S = 60, 15, 60
 AMBIGUOUS_HOLD_BOUND_S, MAX_MERGE_RETRIES = 600, 2
@@ -55,15 +57,22 @@ _INERT_GIT_CONFIG_ARGS = (
     "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.process=",
 )
 PER_INSTALL_HARNESS_PATHS: tuple[str, ...] = (
-    *lc.ENGINEER_HARNESS, *lc.REVIEWER_HARNESS, "app/CLAUDE.md", "app/role.md", "app/project.md", "app/.claude",
+    "engineer/CLAUDE.md", "engineer/role.md", "engineer/project.md", "engineer/agent.json", "engineer/.claude",
+    "reviewer/CLAUDE.md", "reviewer/agent.json", "reviewer/.mcp.json", "reviewer/.claude/settings.json",
+    "app/CLAUDE.md", "app/role.md", "app/project.md", "app/.claude",
 )
+
+
+def _rt():
+    """Lazy runtime imports so pure validators can be imported in standalone tests without LOAM_CONFIG."""
+    import loam_config as lc, loam_engineer as eng, loam_lock, loam_worktree as wt  # noqa: PLC0415
+    return lc, eng, loam_lock, wt
 
 now_iso = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 _safe_code = lambda c: re.sub(r"[^a-zA-Z0-9_.-]", "_", str(c or "unknown"))[:60] or "unknown"
 _safe_repo_slug = lambda s: str(s or "").strip() if REPO_SLUG_RE.fullmatch(str(s or "").strip()) else ""
 _safe_login = lambda s: str(s or "").strip() if LOGIN_RE.fullmatch(str(s or "").strip()) else ""
 _pos_int = lambda v: v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
-detect_hidden_unicode = lambda text: sorted({f"U+{ord(ch):04X}" for ch in _HIDDEN_UNICODE_RE.findall(text)}) if text else []
 has_skip_ci = lambda text: bool(text and SKIP_CI_RE.search(text))
 _norm_path = lambda p: re.sub(r"^(?:\./)+", "", str(p or "").replace("\\", "/")).lstrip("/")
 is_github_path = lambda p: (low := _norm_path(p).lower()) == ".github" or low.startswith(".github/") or "/.github/" in low or low.endswith("/.github")
@@ -106,23 +115,47 @@ def _extract_added_lines(patch: str) -> list[str]:
     return added
 
 
-def _has_lone_cr(patch: str) -> bool:
-    """True if `patch` contains a bare CR (not part of a CRLF line ending)."""
-    lines = (patch[:-1] if patch.endswith("\n") else patch).split("\n")
-    for i, ln in enumerate(lines):
-        if "\r" in ln[:-1]: return True
-        if ln.endswith("\r") and i + 1 < len(lines) and lines[i + 1].startswith("\\"): return True
-    return False
+def _is_disallowed_char(ch: str, *, allow_tab_lf: bool = True, allow_cr: bool = False) -> bool:
+    """True iff `ch` is non-printable, CR (unless allowed), control, format/bidi, or invisible filler/VS."""
+    if ch == "\r": return not allow_cr
+    if ch in ("\t", "\n"): return not allow_tab_lf
+    if ch == "\ufffd": return True
+    cp = ord(ch)
+    if cp in _INVISIBLE_CP or 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF: return True
+    cat = unicodedata.category(ch)
+    return cat in ("Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn") or (cat == "Zs" and ch != " ")
+
+
+def find_disallowed_chars(text: str, *, allow_tab_lf: bool = True, allow_cr: bool = False) -> list[str]:
+    """Return sorted unique `U+XXXX` codes for every disallowed character in `text`."""
+    if not text: return []
+    return sorted({f"U+{ord(ch):04X}" for ch in text if _is_disallowed_char(ch, allow_tab_lf=allow_tab_lf, allow_cr=allow_cr)})
+
+
+def detect_hidden_unicode(text: str, *, allow_tab_lf: bool = False, allow_cr: bool = False) -> list[str]:
+    """Shared detector for disallowed control/invisible/bidirectional characters."""
+    return find_disallowed_chars(text, allow_tab_lf=allow_tab_lf, allow_cr=allow_cr)
+
+
+def check_raw_blob_bytes(raw: bytes) -> tuple[bool, str, str]:
+    """Verify raw blob bytes when a JSON patch contains `^@` or `^[` caret escapes (Q1-a/F6)."""
+    if b"\x00" in raw: return False, "binary_or_incomplete", "Includes a file containing a NUL byte."
+    try: txt = raw.decode("utf-8")
+    except UnicodeDecodeError: return False, "unsupported_patch_encoding", "File contains invalid UTF-8 bytes."
+    if "\r" in txt: return False, "crlf_line_endings", "Contains Windows (CR/CRLF) line endings — convert files to LF (Unix) line endings and push again."
+    if find_disallowed_chars(txt, allow_tab_lf=True, allow_cr=False):
+        return False, "unsupported_patch_encoding", "File contains non-printable control or invisible Unicode characters."
+    return True, "ok", ""
 
 
 def check_pr_files_and_modes(
     files: list[dict[str, Any]], head_tree: dict[str, dict[str, str]], base_tree: dict[str, dict[str, str]],
     *, max_files: int = MAX_PR_FILES, max_patch_bytes: int = MAX_PR_PATCH_BYTES,
 ) -> tuple[bool, str, str, dict[str, Any]]:
-    """Validate touched files/modes/encodings (N8, N10, S4, F6, `.gitignore`) and build diff manifest."""
+    """Validate touched files/modes/encodings (N8, N10, S4, F6, Q1-a, `.gitignore`) and build diff manifest."""
     if not files: return False, "empty_pr", "Pull request changes no files.", {}
     if len(files) > max_files: return False, "too_large", f"Pull request exceeds {max_files}-file limit.", {}
-    total_patch_bytes, manifest_files, added_or_mod, deleted, non_deleted, late_nul_suspects = 0, [], {}, set(), [], []
+    total_patch_bytes, manifest_files, added_or_mod, deleted, non_deleted, raw_blob_suspects = 0, [], {}, set(), [], []
     path_rules = (
         (is_github_path, "touches_github", "Changes files under `.github/`."),
         (is_gitattributes_path, "touches_gitattributes", "Changes `.gitattributes`."),
@@ -136,7 +169,7 @@ def check_pr_files_and_modes(
         if not fn: return False, "invalid_file_list", "Pull request file entry missing filename.", {}
         for p in (x for x in (fn, prev) if x):
             if any(ch in p for ch in ("\x00", "\r", "\n", "\t", "\ufffd")): return False, "unsupported_filename", "Unsupported filename characters.", {}
-            if detect_hidden_unicode(p): return False, "hidden_unicode_content", "PR filename contains hidden or bidirectional Unicode.", {}
+            if find_disallowed_chars(p, allow_tab_lf=False, allow_cr=False): return False, "hidden_unicode_content", "PR filename contains non-printable or invisible Unicode characters.", {}
             for pred, code, msg in path_rules:
                 if pred(p): return False, code, msg, {}
             modes = {str((tm.get(p) or {}).get("mode") or "") for tm in (head_tree, base_tree)}
@@ -153,22 +186,29 @@ def check_pr_files_and_modes(
             return False, "binary_or_incomplete", "Includes a binary or unrendered file.", {}
         patch_str = str(patch or "")
         if patch_str:
-            if "\x00" in patch_str or "\ufffd" in patch_str or _has_lone_cr(patch_str):
-                return False, "unsupported_patch_encoding", "PR diff patch contains invalid UTF-8, NUL, or lone CR bytes.", {}
-            if detect_hidden_unicode(patch_str):
-                return False, "hidden_unicode_content", "PR diff patch contains hidden or bidirectional Unicode.", {}
+            if "\r" in patch_str:
+                return False, "crlf_line_endings", "Contains Windows (CR/CRLF) line endings — convert files to LF (Unix) line endings and push again.", {}
+            if "\x00" in patch_str or "\ufffd" in patch_str:
+                return False, "unsupported_patch_encoding", "PR diff patch contains invalid UTF-8 or NUL bytes.", {}
+            bad_chars = [ch for ch in patch_str if _is_disallowed_char(ch, allow_tab_lf=True, allow_cr=False)]
+            if bad_chars:
+                if any(unicodedata.category(ch) == "Cc" for ch in bad_chars):
+                    return False, "unsupported_patch_encoding", "PR diff patch contains non-printable control characters.", {}
+                return False, "hidden_unicode_content", "PR diff patch contains hidden, invisible, or bidirectional Unicode characters.", {}
         total_patch_bytes += len(patch_str.encode("utf-8", errors="replace"))
         if total_patch_bytes > max_patch_bytes: return False, "too_large", f"Diff exceeds {max_patch_bytes // 1024} KiB cap.", {}
         try: added_lines = _extract_added_lines(patch_str) if patch_str else []
         except ValueError: return False, "invalid_patch", "PR diff patch could not be parsed cleanly.", {}
         if status == "removed":
             if head_ent is not None: return False, "tree_mismatch", "Removed file still exists in head tree.", {}
+            if ("^@" in patch_str or "^[" in patch_str) and SHA_RE.fullmatch(base_blob):
+                raw_blob_suspects.append((fn, base_blob))
             deleted.add(fn)
         else:
             if not head_ent or head_mode not in ALLOWED_FILE_MODES or not SHA_RE.fullmatch(head_blob):
                 return False, "unsupported_file_mode", "Unsupported file mode.", {}
             non_deleted.append(fn)
-            if "^@" in patch_str: late_nul_suspects.append((fn, head_blob))
+            if "^@" in patch_str or "^[" in patch_str: raw_blob_suspects.append((fn, head_blob))
             if status == "renamed" and prev and prev != fn: deleted.add(prev)
             added_or_mod[fn] = {"status": status, "previous_filename": prev, "head_mode": head_mode,
                                 "head_blob": head_blob, "added_lines": added_lines}
@@ -181,7 +221,7 @@ def check_pr_files_and_modes(
         "diff_sha256": diff_sha256, "files": manifest_files, "added_or_mod": added_or_mod,
         "deleted": deleted, "created_paths": sorted(set(non_deleted)),
         "all_paths": set(added_or_mod) | deleted, "total_patch_bytes": total_patch_bytes,
-        "late_nul_suspects": late_nul_suspects,
+        "raw_blob_suspects": raw_blob_suspects,
     }
 
 
@@ -259,7 +299,9 @@ def _gh_api(endpoint: str, *, method: str = "GET", payload: dict[str, Any] | Non
         p = subprocess.run(argv, input=json.dumps(payload).encode("utf-8") if payload is not None else None,
                            capture_output=True, timeout=t, check=False)
     except subprocess.TimeoutExpired:
-        return 0, None, f"gh api timed out after {t}s"
+        return 0, None, "gh api timed out"
+    except OSError as exc:
+        return 0, None, f"gh unavailable: {type(exc).__name__}"
     body, err = (p.stdout or b"").decode("utf-8", errors="replace"), (p.stderr or b"").decode("utf-8", errors="replace").strip()
     status, headers_low = 0, ""
     while body.startswith("HTTP/"):
@@ -352,7 +394,8 @@ def verify_pr_commits_and_compose_message(
     for c in commits_api:
         sha, cmeta = str(c.get("sha") or ""), c.get("commit") or {}
         ameta, msg = cmeta.get("author") or {}, str(cmeta.get("message") or "")
-        if detect_hidden_unicode(msg): return False, "hidden_unicode_content", "PR commit message contains hidden or bidirectional Unicode.", "", "", []
+        if find_disallowed_chars(msg, allow_tab_lf=True, allow_cr=True):
+            return False, "hidden_unicode_content", "PR commit message contains non-printable or invisible Unicode.", "", "", []
         aemail, gh_login = str(ameta.get("email") or ""), str(((c.get("author") or {}).get("login")) or "").strip()
         if sha and gh_login: verified_logins[sha] = gh_login
         entry = {"sha": sha, "subject": msg.splitlines()[0] if msg else "", "author_name": str(ameta.get("name") or ""),
@@ -386,6 +429,7 @@ def verify_pr_commits_and_compose_message(
 
 def _scan_text_against_deny(*, commit_title: str, commit_message: str, paths: list[str],
                             added_lines: list[tuple[str, str]], canonical: Path) -> list[str]:
+    _, _, _, wt = _rt()
     big, allows, problems = wt.deny_rules(canonical)
     hits = list(problems)
     if big is None: return hits
@@ -425,6 +469,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
 
 
 def write_sync_hold(canonical: Path, payload: dict[str, Any]) -> Path:
+    _, _, _, wt = _rt()
     if (hold := wt.sync_hold_path(canonical)) is None: raise RuntimeError("Canonical checkout has no gitdir.")
     clean = {k: v for k, v in payload.items() if k != "message"}
     if "code" in clean: clean["code"] = _safe_code(clean["code"])
@@ -433,12 +478,14 @@ def write_sync_hold(canonical: Path, payload: dict[str, Any]) -> Path:
 
 
 def clear_sync_hold_file(canonical: Path) -> bool:
+    _, _, _, wt = _rt()
     if (hold := wt.sync_hold_path(canonical)) is not None and hold.is_file():
         hold.unlink(); return True
     return False
 
 
 def read_sync_hold(canonical: Path) -> dict[str, Any] | None:
+    _, _, _, wt = _rt()
     if (hold := wt.sync_hold_path(canonical)) is None or not hold.is_file(): return None
     try:
         data = json.loads(hold.read_text(encoding="utf-8"))
@@ -455,6 +502,7 @@ def _write_result_file(result_file: str | None, payload: dict[str, Any]) -> None
 def _notify_hold(*, canonical: Path, repo_slug: str, pr_number: int, code: str, expected_main: str = "",
                  merge_sha: str = "", notify_agent: str | None = None, key_suffix: str = "") -> str:
     """Alert via `loam_attention.tell` with ZERO contributor-authored text (N6, N7, F9)."""
+    _, _, _, wt = _rt()
     hold, sc, safe_repo, pr_n = wt.sync_hold_path(canonical), _safe_code(code), _safe_repo_slug(repo_slug) or "Loam", _pos_int(pr_number)
     detail = json.dumps({
         "repo": safe_repo, "pr_number": pr_n, "code": sc, "hold_file": str(hold) if hold else "",
@@ -472,7 +520,8 @@ def _notify_hold(*, canonical: Path, repo_slug: str, pr_number: int, code: str, 
         return f"failed: {type(exc).__name__}"
 
 
-def _resolve_project_and_canonical(project_name: str = "Loam") -> tuple[eng.Project, Path]:
+def _resolve_project_and_canonical(project_name: str = "Loam") -> tuple[Any, Path]:
+    _, eng, _, wt = _rt()
     proj = eng.resolve_project(project_name)
     return proj, wt.canonical(proj).resolve()
 
@@ -635,7 +684,9 @@ def _settle_hold_locked(canonical: Path, hold: dict[str, Any], *, notify_agent: 
         if sc in told: return "repeat"
         st_t = _notify_hold(canonical=canonical, repo_slug=slug, pr_number=pr_num, code=sc, expected_main=expected_main,
                             merge_sha=merge_sha, notify_agent=target_agent, key_suffix=str(h.get("created_at") or ""))
-        if st_t in ("told", "repeat"): told.append(sc)
+        if st_t in ("told", "repeat"):
+            told.append(sc)
+            if target_agent: h["notify_agent"] = target_agent
         if persist: _save({"code": sc, "pid": 0, "pid_start_ticks": 0, "told_codes": told})
         return st_t
 
@@ -747,8 +798,28 @@ def _hold_busy_error(hold: dict[str, Any]) -> tuple[str, str]:
     return "sync_hold_active", "Canonical main sync hold is active; inspect with --inspect-hold before accepting."
 
 
+def verify_landed_commit_local(canonical: Path, sha: str, expected_main: str = "",
+                               expected_tree_sha: str = "") -> tuple[bool | None, str]:
+    """Verify a `landed` result file strictly against local git (Q3-b; never stale)."""
+    s = str(sha or "").strip().lower()
+    if not SHA_RE.fullmatch(s): return False, "invalid_sha"
+    if not canonical.is_dir() or not (canonical / ".git").exists(): return None, "unavailable"
+    if _inert_git(canonical, "merge-base", "--is-ancestor", s, f"refs/heads/{MAIN}", check=False).returncode != 0:
+        return False, "not_on_main"
+    em, et = str(expected_main or "").strip().lower(), str(expected_tree_sha or "").strip().lower()
+    if SHA_RE.fullmatch(em):
+        parents = [p.lower() for p in _inert_git(canonical, "show", "--no-patch", "--format=%P", s, check=False).stdout.split() if p]
+        if parents != [em]: return False, "parent_mismatch"
+    if SHA_RE.fullmatch(et) and (_inert_rev(canonical, f"{s}^{{tree}}") or "") != et:
+        return False, "tree_mismatch"
+    return True, "ok"
+
+
 def _check_canonical_ready(canonical: Path) -> tuple[bool, str, str, str]:
-    """Reuse landing's `wt.canonical_ready`, refresh stat cache (S11), and check ahead vs diverged (N8)."""
+    """Reuse landing's `wt.canonical_ready`, refuse shallow clones, refresh stat cache (S11), never silent-ff (Q2-a)."""
+    _, _, _, wt = _rt()
+    if _inert_git(canonical, "rev-parse", "--is-shallow-repository", check=False).stdout.strip().lower() == "true":
+        return False, "shallow_canonical", "Canonical checkout is a shallow clone; full git history is required.", ""
     _inert_git(canonical, "update-index", "-q", "--refresh", check=False)
     if _inert_git(canonical, "diff-index", "--quiet", "HEAD", "--", check=False).returncode != 0:
         return False, "canonical_dirty", "Canonical checkout has uncommitted tracked changes.", ""
@@ -768,10 +839,9 @@ def _check_canonical_ready(canonical: Path) -> tuple[bool, str, str, str]:
     if local_main != origin_main:
         if _inert_git(canonical, "merge-base", "--is-ancestor", origin_main, local_main, check=False).returncode == 0:
             return False, "local_main_ahead", f"Local `{MAIN}` is ahead of `origin/{MAIN}`; push or sync before accepting.", ""
-        if _inert_git(canonical, "merge-base", "--is-ancestor", local_main, origin_main, check=False).returncode != 0:
-            return False, "main_diverged", f"Local `{MAIN}` diverged from `origin/{MAIN}`.", ""
-        if _inert_git(canonical, "merge", "--ff-only", "--no-overwrite-ignore", f"refs/remotes/origin/{MAIN}", check=False).returncode != 0 or _inert_rev(canonical, f"refs/heads/{MAIN}") != origin_main:
-            return False, "pre_sync_failed", f"Could not fast-forward local `{MAIN}` to `origin/{MAIN}`.", ""
+        if _inert_git(canonical, "merge-base", "--is-ancestor", local_main, origin_main, check=False).returncode == 0:
+            return False, "origin_main_moved", f"origin/{MAIN} moved ahead of local `{MAIN}`; sync via landing gate before accepting.", ""
+        return False, "main_diverged", f"Local `{MAIN}` diverged from `origin/{MAIN}`.", ""
     return True, "ok", "", origin_main
 
 
@@ -801,6 +871,7 @@ def carry_over_pr(
     ):
         if bad: return _fail(code, msg)
 
+    _, _, loam_lock, wt = _rt()
     proj, canonical = _resolve_project_and_canonical(project_name)
     if proj.pull_request: return _fail("project_unsupported", f"Project `{proj.name}` lands via pull requests and is not supported here.")
     if wt.sync_hold_path(canonical) is None: return _fail("no_gitdir", "Canonical checkout has no gitdir.")
@@ -855,12 +926,14 @@ def carry_over_pr(
                 if not ok_mb: return _fail(mb_code, mb_msg, state="needs_update")
                 ok_f, f_code, f_msg, manifest = check_pr_files_and_modes(files, head_tree, mb_tree)
                 if not ok_f: return _fail(f_code, f_msg)
-                for _, blob_sha in (manifest.get("late_nul_suspects") or ()):
+                for _, blob_sha in (manifest.get("raw_blob_suspects") or ()):
                     _, bdata = _gh_dict(f"repos/{slug}/git/blobs/{blob_sha}")
                     try: raw_b = base64.b64decode(str((bdata or {}).get("content") or "")) if bdata else None
                     except ValueError: raw_b = None
-                    if raw_b is None or b"\x00" in raw_b:
-                        return _fail("binary_or_incomplete", "Includes a file containing a NUL byte.")
+                    if raw_b is None:
+                        return _fail("binary_or_incomplete", "Could not verify raw blob bytes for caret-escaped patch.")
+                    ok_b, b_code, b_msg = check_raw_blob_bytes(raw_b)
+                    if not ok_b: return _fail(b_code, b_msg)
                 if expected_diff_sha256 and manifest["diff_sha256"] != expected_diff_sha256:
                     return _fail("diff_mismatch", "Live PR diff digest does not match the diff served to the reader.")
                 ok_tree, tree_code, tree_msg, expected_tree_sha = verify_and_build_expected_tree_sha(
@@ -945,6 +1018,7 @@ def carry_over_pr(
 
 def resolve_hold(*, project_name: str = "Loam", notify_agent: str | None = None) -> dict[str, Any]:
     """Settle an interrupted/ambiguous hold or ensure a terminal hold was told once. Stat-only when clear."""
+    _, _, loam_lock, wt = _rt()
     proj, canonical = _resolve_project_and_canonical(project_name)
     if read_sync_hold(canonical) is None: return {"ok": True, "hold_active": False, "orphaned": False}
     try:
@@ -965,6 +1039,7 @@ def resolve_hold(*, project_name: str = "Loam", notify_agent: str | None = None)
 
 
 def inspect_sync_hold(*, project_name: str = "Loam", repo_slug: str | None = None) -> dict[str, Any]:
+    _, _, _, wt = _rt()
     _, canonical = _resolve_project_and_canonical(project_name)
     hold, local_main, fetch_err = read_sync_hold(canonical), _inert_rev(canonical, f"refs/heads/{MAIN}") or "", ""
     try: _fetch_origin_main(canonical)
@@ -984,6 +1059,7 @@ def inspect_sync_hold(*, project_name: str = "Loam", repo_slug: str | None = Non
 
 def clear_sync_hold(*, confirm_origin_main: str, reason: str = "", project_name: str = "Loam",
                     force_resolving: bool = False, lock_wait_s: float = 15.0) -> dict[str, Any]:
+    _, _, loam_lock, wt = _rt()
     proj, canonical = _resolve_project_and_canonical(project_name)
     try:
         with loam_lock.live(proj.live_lock, "clear-hold", wait_seconds=lock_wait_s):

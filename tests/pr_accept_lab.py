@@ -110,6 +110,8 @@ def files(mb, head, patch_overrides=None):
         binary = ("\nBinary files " in chunk) or ("GIT binary patch" in chunk)
         patch = chunk[idx + 1:] if (idx >= 0 and not binary) else None
         if patch is not None and patch.endswith("\n"): patch = patch[:-1]
+        if patch is not None:
+            patch = patch.replace("\x00", "^@").replace("\x1b", "^[")
         if patch_overrides and new in patch_overrides:
             patch = patch_overrides[new]
         adds = dels = 0
@@ -154,7 +156,9 @@ def pr_obj(s, n):
     obj = {"number": int(n), "title": pr["title"], "draft": bool(pr.get("draft")), "author_association": pr.get("assoc", "NONE"),
            "html_url": f"https://github.com/{s['slug']}/pull/{n}", "body": pr.get("body", ""),
            "user": {"login": pr["opener"], "type": pr.get("opener_type", "User")},
-           "base": {"ref": pr.get("base_ref", "main"), "sha": pr.get("base_sha") or t, "repo": {"full_name": s["slug"]}},
+           "base": {"ref": pr.get("base_ref", "main"),
+                    "sha": pr.get("base_sha") or (pr.get("merged_base") if pr.get("merged") else _stale_base(pr, t)),
+                    "repo": {"full_name": s["slug"]}},
            "head": {"ref": "fix", "sha": head, "repo": {"full_name": pr.get("head_repo", f"{pr['opener']}/demo")}},
            "updated_at": pr.get("updated_at", "2026-12-12T00:00:00Z"),
            "created_at": pr.get("created_at", "2026-12-12T00:00:00Z")}
@@ -238,8 +242,13 @@ def do_merge(s, n, payload):
     ae = g("show", "-s", "--format=%ae", first[0]) if first else "x@x"
     msg = f"{payload.get('commit_title') or pr['title']}\n\n{payload.get('commit_message') or ''}"
     base = tip()
-    sha = g("commit-tree", tr, "-p", base, "-m", msg, env={"GIT_AUTHOR_NAME": an, "GIT_AUTHOR_EMAIL": ae,
-            "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"})
+    mm = str((payload or {}).get("merge_method") or "squash").strip().lower()
+    if mm == "merge":
+        sha = g("commit-tree", tr, "-p", base, "-p", head, "-m", msg, env={"GIT_AUTHOR_NAME": an, "GIT_AUTHOR_EMAIL": ae,
+                "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"})
+    else:
+        sha = g("commit-tree", tr, "-p", base, "-m", msg, env={"GIT_AUTHOR_NAME": an, "GIT_AUTHOR_EMAIL": ae,
+                "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"})
     g("update-ref", "refs/heads/main", sha, base)
     pr.update(merged=True, state="closed", merge_commit_sha=sha, merged_base=base)
     s.setdefault("merges", []).append({"pr": int(n), "sha": sha, "payload": payload, "at": time.time()})
@@ -284,9 +293,10 @@ def route(s, method, ep, payload, accept):
         return 200, page(fl)
     m = re.fullmatch(r"pulls/(\d+)/commits", rest)
     if m: return 200, page(commits(s, m.group(1)))
-    m = re.fullmatch(r"compare/([0-9a-f]{40})\.\.\.([0-9a-f]{40})", rest)
+    m = re.fullmatch(r"compare/([0-9a-f]{40}|[A-Za-z0-9._/-]+)\.\.\.([0-9a-f]{40})", rest)
     if m:
-        a, b = m.groups()
+        raw_a, b = m.groups()
+        a = raw_a if re.fullmatch(r"[0-9a-f]{40}", raw_a) else g("rev-parse", f"refs/heads/{raw_a}")
         # Pick one merge base naturally (or explicit override for criss-cross tests).
         mb = s.get("force_compare_mb") or g("merge-base", a, b, check=False)
         if not mb:

@@ -4369,6 +4369,33 @@ listener for immediate notification in an open page.
     - Removed duplicate `is_per_install_harness_path` from `check_local_ignored_paths`
       so `check_pr_files_and_modes` is the single authoritative check; added real-CLI
       tests killing every surviving protection from the 7th-review mutation suite.
+  - Eighth-review hardening (2026-12-13):
+    - Unified character & CR rule (`lib/loam_pr_accept.py` shared directly by the
+      reader/plugin via lazy runtime imports so standalone tests never trip
+      `loam_config._guard_test_config`): refuses ANY CR/CRLF (`crlf_line_endings`
+      with actionable convert-to-LF message), all `Cc` other than `\t`/`\n`, `Cf`,
+      `Zl`, `Zp`, `Cs`, `Co`, `Cn`, non-ASCII `Zs`, invisible fillers (`U+034F`,
+      `U+115F..1160`, `U+17B4..17B5`, `U+180B..180F`, `U+2800`, `U+3164`, `U+FFA0`),
+      variation selectors (`U+FE00..U+FE0F`, `U+E0100..U+E01EF`), `U+FFFD`, and
+      tab/LF in filenames. Raw git blob check now triggers on BOTH `^@` (NUL) and
+      `^[` (GitHub's ESC escape), allowing genuine ASCII regexes like `^[a-z]`.
+    - No silent fast-forward in `_check_canonical_ready`: if `local_main` is still
+      behind `origin/main` after the engine's own fetch (e.g. `wt.canonical_ready`
+      could not fetch), refuses `origin_main_moved` so only `wt.sync_with_origin`
+      absorbs foreign commits and emits `remote_ff_unverified`. Also refuses shallow
+      canonical clones (`rev-parse --is-shallow-repository == true` -> `shallow_canonical`).
+    - Sweep resilience (`lib/loam_results.py` & `_gh_api`): `_gh_api` catches
+      `OSError` (missing `gh` on `PATH`) so `resolve_hold()` marks `overdue: true`
+      and alerts instead of crashing; `kick_all()` catches any unexpected exception
+      from `resolve_hold()` and emits one `pr-sync-hold-error:<created_at>` alert
+      per hold (class name only, zero untrusted text) while still importing zero PR
+      modules on a clear install.
+    - Local-git result verification (`verify_landed_commit_local`): checks `main`
+      ancestry, sole parent, and tree SHA in local git (never stale like a GitHub
+      read replica), replacing GitHub-API deletion of landed result files.
+    - Test stub alignment (`tests/pr_accept_lab.py`): models real GitHub's `^@`/`^[`
+      patch escapes, stale `pr.base.sha` until close/reopen, `compare/main...<sha>`,
+      and `merge_method="merge"` 2-parent merge commits.
 
 
 
