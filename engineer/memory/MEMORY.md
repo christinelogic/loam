@@ -4211,39 +4211,41 @@ listener for immediate notification in an open page.
   merge commit). Both paths work even when `maintainer_can_modify` is false
   (typical for Device Flow fork PRs) and keep the contributor as commit author
   with exact `Signed-off-by:` and `Contributor-agreement: CLA-1.0` trailers.
-- **Hardened carry-over & allowlist test seal (`lib/loam_pr_accept.py`, `lib/loam_worktree.py`, `bin/engineer-job`):**
+- **Clean rebase-only carry-over & airtight allowlist test seal (`lib/loam_pr_accept.py`, `lib/loam_pr_terms.py`):**
+  - Conflict handoffs, grant files, wall modifications, and push-gate carve-outs
+    were removed completely. `bin/engineer-job` and `lib/loam_worktree.py` walls,
+    `push_gate`, `settle_commits`, `reauthor_landed`, and `push_origin` remain
+    untouched (`lib/loam_worktree.py` checks only `.git/loam-sync-hold.json` in
+    `sync_with_origin` when that file exists). Because GitHub performs the
+    rebase-merge onto `origin/main` and this box only fast-forwards local `main`,
+    no foreign-authored commit is ever pushed from this box and later ordinary
+    landings never rewrite contributor commits already on `origin/main`.
   - Root-owned switch `[feedback] accept_enabled = true` in `/etc/loam/loam.toml`
-    gates acceptance (default off, zero env bypass). `--head-sha` is required on
-    every carry-over so a force-push after review is refused (`head_moved`).
-  - Grants carry an explicit `expires_at` TTL (30 min clean / 2 h handoff),
-    single-use retirement in `.consumed.jsonl`, per-commit `patch_id`,
-    `diff_sha256`, and `body_sha256`, and `bound_job_id` +
-    `require_head_ancestor` on conflict handoffs. `grants_dir()` is masked with
-    empty `ro` tmpfs inside every `walled()` job and `brief.md` is mounted
-    read-only. `push_origin()` never scans disk grants when `accepted is None`,
-    and `reauthor_landed()` behaves identically to ordinary landings when no
-    explicit grant is passed.
-  - Under `settle_commits(..., accepted=grant)`, an unmatching foreign commit is
-    left untouched (never silently re-authored into the maintainer's name) so
-    `push_gate()` refuses it loudly.
-  - `untrusted_test_argv` runs accepted-PR tests inside `unshare -Urmnpf
-    --mount-proc` + `setpriv --no-new-privs` + `env -i` from a clean `git
-    archive` export (zero host `.git/hooks` or `.git/config`), with `$HOME` and
-    `/tmp` replaced by RAM `tmpfs`, `MCP_VENV` and `uv` mounted read-only via
-    `mount --bind -o ro` (which succeeds in unprivileged userns where `--rbind`
-    + `remount,bind,ro` returns EPERM), `/etc/loam` and `/run/user/<uid>`
-    masked empty `ro`, and loopback-only networking. Ordinary landings keep
-    `platform_argv` unchanged.
-  - Conflict handoffs run under `handoff_seal=True` (`--no-new-privs`, PID
-    namespace, credentials/vault/plugins/canonical-`.git` masked, dotfiles and
-    clone `.git/config` + `.git/hooks` read-only, zero plugin MCP servers),
-    omit PR title and raw test output from the brief, pre-fetch
-    `refs/loam/accepted-pr-<n>`, and verify completion only after systemd unit
-    exit plus canonical `main` + `origin/main` + GitHub PR `merged` check.
-  - `github_rebase_merge` requires local `main == origin/main` before merging
-    and checks `origin/main^{tree} == expected_tree` *before* fast-forwarding
-    local `main` (`tree_mismatch` / `merged_sync_failed` never move local `main`
-    or report `"landed"`).
+    gates acceptance (default off, zero env override — never reads `LOAM_CONFIG`),
+    re-checked at start, after tests, and under `live_lock` immediately before
+    calling GitHub's merge API. Pull-request projects (`--project`) and non-`main`
+    bases are refused. Conflicting PRs and PRs with merge commits return
+    `state="needs_update"` before any PR code runs.
+  - `export_exact_tree` exports tracked blobs via `git ls-tree -r -z` + `git
+    cat-file --batch` (never `git archive`, immune to `.gitattributes`
+    `export-ignore`/`export-subst`), refuses submodules (`160000`) and escaping
+    symlinks, and proves exact match via pure-Python `compute_dir_git_tree_sha`.
+  - `run_untrusted_tests` runs inside `unshare -Urmnpif --mount-proc` + `setpriv
+    --no-new-privs` + `prlimit` + cgroup v2 `MemoryMax`/`TasksMax` (when
+    available), replaces `$HOME`/`/tmp`/`/var/tmp`/`/dev/shm` with private
+    bounded `tmpfs`, masks `/run`, `/etc/loam`, `/dev/mqueue`, and
+    `/etc/resolv.conf` empty `ro` (blocking host Unix sockets & DNS), binds only
+    read-only `MCP_VENV` and `uv`, and enforces bounded wall-clock time and
+    streaming output limits.
+  - `lib/loam_pr_terms._git_log_commits` enumerates SHAs via `git rev-list` and
+    parses each commit with NUL (`%x00`) delimiters so `\x1e`/`\x1f` bytes in
+    commit messages cannot inject entries.
+  - Post-merge verification checks `origin/main^{tree} == expected_tree` and
+    every commit in `main_tested..origin/main` (regardless of identity) by BOTH
+    `patch_id` AND `diff_sha256` (`--no-commit-id`) AND `body_sha256` + author
+    before fast-forwarding local `main`; any mismatch writes
+    `.git/loam-sync-hold.json` so subsequent ordinary landings refuse loudly
+    until cleared by hand.
 
 
 

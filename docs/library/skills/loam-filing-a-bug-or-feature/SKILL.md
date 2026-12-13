@@ -216,7 +216,9 @@ Loam?”*
 
 The engineer prepares only that one change on a clean branch based on the
 running release (or `origin/main` when tracking `main` — maintainers rebase
-accepted work on merge, so contributors never have to chase `main`):
+accepted pull requests cleanly onto `main` on merge; if a pull request
+conflicts with newer changes on `main`, maintainers send it back to its author
+to update before it can be accepted):
 
 ```
 loam report pr \
@@ -308,16 +310,17 @@ loam report pr \
 - **Follow-up and revisions:** nightly `loam report check` watches open pull
   requests unauthenticated for maintainer comments, change requests, merges and
   closes.
-  - **Change requested / comment:** the install-news agent tells the owner in
-    one line with the link. To revise the same pull request, brief project
-    `Loam` with a title beginning `Updates #N: …`. The engineer lands the
-    revision on the install's local `main`, runs
-    `loam report pr --update N --commits RANGE --body "…" [--reply "…"]`, and
-    returns a fresh card; sending fast-forwards the existing fork branch (never
-    force-pushing) and posts any `--reply` comment in the owner's own name
-    using the same upstream user grant (offering the same one-time code inline
-    if missing/expired/revoked, and always keeping a one-tap **Copy reply**
-    fallback if posting returns HTTP 403 or is skipped).
+  - **Change requested / update needed / comment:** the install-news agent tells
+    the owner in one line with the link (including when a pull request conflicts
+    with newer changes on `main` and maintainers send it back to be updated). To
+    revise the same pull request, brief project `Loam` with a title beginning
+    `Updates #N: …`. The engineer lands the revision on the install's local
+    `main`, runs `loam report pr --update N --commits RANGE --body "…" [--reply "…"]`,
+    and returns a fresh card; sending updates the existing fork branch and posts
+    any `--reply` comment in the owner's own name using the same upstream user
+    grant (offering the same one-time code inline if missing/expired/revoked,
+    and always keeping a one-tap **Copy reply** fallback if posting returns
+    HTTP 403 or is skipped).
   - **Merged:** the owner is told. When the release carrying that rebased
     change arrives, `loam update` takes it without conflicting on the same
     content and dissolves the install's local copy.

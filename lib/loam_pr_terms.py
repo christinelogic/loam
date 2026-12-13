@@ -600,26 +600,41 @@ def format_check_report(result: dict) -> str:
 
 
 def _git_log_commits(repo: Path, base_sha: str, head_sha: str) -> list[dict]:
-    out = subprocess.check_output(
+    """Read commits in ``base_sha..head_sha`` without injectable text separators.
+
+    Enumerates commit SHAs via ``git rev-list`` first (one 40-hex SHA per line)
+    and inspects each commit with NUL (``%x00``) field delimiters — git rejects
+    NUL bytes inside commit metadata and messages, so no control byte in a
+    commit message (such as ``\\x1e`` or ``\\x1f``) can split or forge entries.
+    """
+    rev_out = subprocess.check_output(
         [
-            "git", "-C", str(repo), "log", "--no-merges", "--reverse",
-            "--format=%H%x1f%an%x1f%ae%x1f%s%x1f%B%x1e",
+            "git", "-C", str(repo), "rev-list", "--no-merges", "--reverse",
             f"{base_sha}..{head_sha}",
         ],
         text=True,
         encoding="utf-8",
         errors="replace",
     )
+    shas = [line.strip() for line in rev_out.splitlines() if line.strip()]
     commits: list[dict] = []
-    for entry in out.split("\x1e"):
-        if not entry.strip():
-            continue
-        parts = entry.lstrip("\n").split("\x1f", 4)
+    for sha in shas:
+        raw = subprocess.check_output(
+            [
+                "git", "-C", str(repo), "show", "-s",
+                "--format=%H%x00%an%x00%ae%x00%s%x00%B",
+                sha,
+            ],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        parts = raw.split("\x00", 4)
         if len(parts) < 5:
             continue
-        sha, aname, aemail, subject, body = parts
+        got_sha, aname, aemail, subject, body = parts
         commits.append({
-            "sha": sha.strip(),
+            "sha": got_sha.strip(),
             "author_name": aname.strip(),
             "author_email": aemail.strip(),
             "subject": subject.strip(),

@@ -237,18 +237,14 @@ def _strip_own_signoff(body: str, want: str) -> str:
 
 def push_gate(repo: Path, since: str | None, deny: Path | None = None,
               head: str = MAIN, objects: Path | None = None, *,
-              expected: tuple[str, str] | None = None,
-              accepted: dict | list[dict] | None = None) -> list[str]:
+              expected: tuple[str, str] | None = None) -> list[str]:
     """Why `head` may not be pushed past `since` (what the remote has; None
     for a remote that has nothing). Empty when it may. ``deny`` defaults to
     the checkout's `loam.pushDeny`. ``objects`` is the repository the
     commits are read from when it is not ``repo`` (a landing asks of the
     job's clone before the canonical checkout has its commits); the
     deny list always comes from ``repo``. The launcher passes the resolved job
-    identity as ``expected``; a standalone check uses the checkout identity.
-    ``accepted`` is a narrow accepted-contribution grant (or list of grants)
-    minted by `lib/loam_pr_accept.py` after DCO+CLA verification; when omitted,
-    any commit whose author or committer differs from ``expected`` is refused."""
+    identity as ``expected``; a standalone check uses the checkout identity."""
     objects = objects or repo
     spec = [f"{since}..{head}"] if since else [head]
     commits = git(objects, "rev-list", "--reverse", *spec, check=False).stdout.split()
@@ -260,22 +256,13 @@ def push_gate(repo: Path, since: str | None, deny: Path | None = None,
     name, email = expected if expected is not None else identity(repo)
     want = f"{name} <{email}>"
     big, allows, problems = deny_rules(repo, deny)
-    commits_meta: list[dict[str, str]] = []
     for sha in commits:
         meta = git(objects, "show", "-s", "--format=%an <%ae>%x00%cn <%ce>%x00%B",
                    sha).stdout
         author, committer, body = (meta.split("\0", 2) + ["", ""])[:3]
-        if accepted is not None:
-            commits_meta.append({
-                "sha": sha,
-                "author": author,
-                "committer": committer,
-                "body": body,
-            })
-        else:
-            for role, who in (("author", author), ("committer", committer)):
-                if who != want:
-                    problems.append(f"{sha[:7]}: {role} is {who!r}, expected {want!r}")
+        for role, who in (("author", author), ("committer", committer)):
+            if who != want:
+                problems.append(f"{sha[:7]}: {role} is {who!r}, expected {want!r}")
         if not big:
             continue
         scan_body = _strip_own_signoff(body, want) if (name and email) else body
@@ -293,12 +280,6 @@ def push_gate(repo: Path, since: str | None, deny: Path | None = None,
                 for m in big.finditer(line[1:]):
                     if not any(path == w and rx.search(m.group(0)) for w, rx in allows):
                         problems.append(f"{sha[:7]}: {path} adds {m.group(0)!r}")
-    if accepted is not None:
-        import loam_pr_accept  # noqa: PLC0415
-        id_problems = loam_pr_accept.validate_accepted_range(
-            repo, commits_meta, want, accepted, objects=objects, head=head)
-        if id_problems:
-            problems = id_problems + problems
     return problems
 
 
@@ -358,13 +339,9 @@ def remake(repo: Path, since: str, head: str, pick) -> str:
             mapped[sha] = sha
             continue
         if change is not None:
-            if len(change) == 5:
-                an, ae, cn, ce, msg = change
-            else:
-                an = cn = change[0]
-                ae = ce = change[1]
-                msg = change[2]
-            body = msg.encode("utf-8", "surrogateescape")
+            an = cn = change[0]
+            ae = ce = change[1]
+            body = change[2].encode("utf-8", "surrogateescape")
         else:
             (an, ae), (cn, ce) = a[:2], c[:2]
         env = dict(os.environ, GIT_AUTHOR_NAME=an, GIT_AUTHOR_EMAIL=ae,
@@ -416,14 +393,10 @@ def remote_tips(repo: Path) -> list[str]:
 
 
 def settle_commits(want: dict, repo: Path, tree: Path, branch: str,
-                   main_sha: str, say, result: dict | None = None, *,
-                   accepted: dict | None = None) -> str | None:
+                   main_sha: str, say, result: dict | None = None) -> str | None:
     """Set the clone's identity and normalize unpublished commits before merging.
     Preserve signatures. An ungated checkout also preserves human attribution.
-    When ``accepted`` is a verified outside-contribution grant, preserve the
-    contributor's exact authorship and verbatim DCO/CLA message (keeping
-    original PR commit hashes intact when present, and normalizing only the
-    committer on rebased commits). Return the previous tip if the branch moves."""
+    Return the previous tip if the branch moves."""
     if not is_clone(tree):
         return None
     if not want["name"] or not want["email"]:
@@ -444,41 +417,10 @@ def settle_commits(want: dict, repo: Path, tree: Path, branch: str,
     gated = gate_on(repo)
     agents = {(name, email.lower()), (identity(repo)[0], identity(repo)[1].lower())}
     kept_signed: list[str] = []
-    accept_mod = None
-    accept_cla_ver = ""
-    if accepted is not None:
-        import loam_pr_accept  # noqa: PLC0415
-        if loam_pr_accept.is_valid_grant(accepted):
-            accept_mod = loam_pr_accept
-            accept_cla_ver = loam_pr_accept.expected_cla_version_for(repo, accepted)
-
-    want_str = f"{name} <{email}>"
 
     def pick(sha, author, committer, message, signed):
         if sha not in own:
             return None
-        if accept_mod is not None:
-            author_s = f"{author[0]} <{author[1]}>"
-            committer_s = f"{committer[0]} <{committer[1]}>"
-            ok, mode = accept_mod.check_commit_identity(
-                sha, author_s, committer_s, message, want_str, accepted,
-                objects=tree, expected_cla_version=accept_cla_ver)
-            if ok and mode in ("accepted_original", "accepted_rebased"):
-                return None
-            # Only normalize committer on a rebased commit whose exact patch,
-            # body, author, and DCO/CLA match an entry in the verified grant.
-            if accept_mod.match_rebased_commit(
-                    tree, sha, author_s, message, accepted,
-                    expected_cla_version=accept_cla_ver) is not None:
-                if signed:
-                    kept_signed.append(sha[:10])
-                    return None
-                return author[0], author[1], name, email, message
-            # NEVER silently re-author an unmatching foreign commit into the
-            # owner's name under an accepted-PR grant: leave it intact so
-            # push_gate refuses it loudly (e.g., if a handoff merged a moved PR head).
-            if author != (name, email):
-                return None
         if not (gated or loam_git_identity.agent_made(author, committer, agents)):
             return None
         clean = loam_git_identity.strip_provider(message)
@@ -520,21 +462,16 @@ def landings_only(repo: Path, since: str) -> bool:
 
 
 def reauthor_landed(repo: Path, since: str | None, *,
-                    expected: tuple[str, str],
-                    accepted: dict | list[dict] | None = None) -> tuple[str, str] | None:
+                    expected: tuple[str, str]) -> tuple[str, str] | None:
     """Re-author the landed commits `origin` lacks when another identity
     holds them and only landings put them there: (old main, new main), or
-    None when nothing was done. When an explicit accepted-contribution grant
-    is passed, preserve contributor authorship; without a grant, behavior is
-    unchanged from before accepted-PR support."""
-    if accepted:
-        return None
+    None when nothing was done."""
     name, email = expected
     head = rev(repo, MAIN)
     if not since or not head or not name or not email \
             or not is_ancestor(repo, since, head) \
-            or not landings_only(repo, since) \
-            or not foreign(repo, since, head, f"{name} <{email}>"):
+            or not foreign(repo, since, head, f"{name} <{email}>") \
+            or not landings_only(repo, since):
         return None
     mark = rev(repo, BACKUP_MARK) if has_remote(repo, BACKUP) else None
     if mark and not is_ancestor(repo, mark, since):
@@ -554,12 +491,10 @@ def reauthor_landed(repo: Path, since: str | None, *,
     return head, new
 
 
-def push_origin(project: eng.Project, *, expected: tuple[str, str] | None = None,
-                accepted: dict | list[dict] | None = None) -> bool | str:
+def push_origin(project: eng.Project, *, expected: tuple[str, str] | None = None) -> bool | str:
     """Push `main` to `origin`, through the gate when the checkout has
     one: True, or why not. Gated, it first re-authors landed commits
-    (``reauthor_landed``), which may move `main`. Never scans grants on disk;
-    only an explicit ``accepted`` grant passed by the caller is honored."""
+    (``reauthor_landed``), which may move `main`."""
     repo = canonical(project)
     problems = []
     if gate_on(repo):
@@ -569,8 +504,8 @@ def push_origin(project: eng.Project, *, expected: tuple[str, str] | None = None
         if expected is None:
             want = job_identity(project, repo)
             expected = want["name"], want["email"]
-        reauthor_landed(repo, since, expected=expected, accepted=accepted)
-        problems = push_gate(repo, since, expected=expected, accepted=accepted)
+        reauthor_landed(repo, since, expected=expected)
+        problems = push_gate(repo, since, expected=expected)
     if problems:
         shown = "; ".join(problems[:5]) + (
             f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
@@ -1188,39 +1123,11 @@ def wall_paths(project: eng.Project, record: dict, job_dir: Path) -> dict:
             "ro_after": keep(ro_after), "rw": keep(rw)}
 
 
-def _grants_seal_dirs() -> list[Path]:
-    """Authoritative accepted-contribution grant directories that MUST be
-    masked empty and read-only inside every walled job so no walled job can
-    forge or read another job's acceptance grants."""
-    out: list[Path] = []
-    candidates = [lc.STATE / "accepted-contributions"]
-    override = (os.environ.get("LOAM_ACCEPTED_CONTRIBUTIONS_DIR") or "").strip()
-    if override:
-        candidates.append(Path(override))
-    for path in candidates:
-        try:
-            path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        except OSError:
-            pass
-        if path.is_dir() and path not in out:
-            out.append(path)
-    return out
-
-
 def wall_script(project: eng.Project, record: dict, job_dir: Path,
-                protect: list[Path] = (), *, handoff_seal: bool = False) -> str:
-    """Build the mount sequence, including read-only overlays on protected paths
-    and mandatory empty read-only tmpfs masks over accepted-contribution grants.
-
-    When ``handoff_seal`` is True (conflict-resolution handoff for an outside
-    pull request), additionally masks host credentials/state/vault/plugins and
-    canonical `.git`, and locks host dotfiles, tool dirs, and the clone's own
-    `.git/config` and `.git/hooks` read-only so untrusted PR code or a steered
-    session cannot exfiltrate credentials or persist hooks outside the seal."""
+                protect: list[Path] = ()) -> str:
+    """Build the mount sequence, including read-only overlays on protected paths."""
     paths = wall_paths(project, record, job_dir)
-    tree = Path(record["path"])
-    repo = canonical(project)
-    stage_root = f"/tmp/loam-wall-{tree.name}-{os.getpid()}"
+    stage_root = f"/tmp/loam-wall-{Path(record['path']).name}-{os.getpid()}"
     staged = paths["rw_broad"] + paths["rw"]
     steps = [f"mkdir -p {_q(stage_root)}"]
     for i, path in enumerate(staged):
@@ -1243,69 +1150,9 @@ def wall_script(project: eng.Project, record: dict, job_dir: Path,
     offset = len(paths["rw_broad"])
     for i, path in enumerate(paths["rw"]):
         steps += place(offset + i, path)
-
-    # Always lock brief.md and accepted-contribution.json read-only inside the
-    # wall so a job can never rewrite its own frontmatter or grant pointer.
-    all_protect = list(protect)
-    for ro_job_file in (job_dir / "brief.md", job_dir / "accepted-contribution.json"):
-        if ro_job_file.exists() and ro_job_file not in all_protect:
-            all_protect.append(ro_job_file)
-    for path in all_protect:
+    for path in protect:
         if path.exists():
             steps += read_only(path)
-
-    # Always mask accepted-contribution grants empty and read-only inside EVERY wall.
-    for gdir in _grants_seal_dirs():
-        if gdir != tree and gdir != job_dir and gdir not in tree.parents and gdir not in job_dir.parents:
-            steps.append(f"mount -t tmpfs -o ro,size=64k,mode=0555 loam-no-grants {_q(str(gdir))}")
-
-    if handoff_seal:
-        # Mask credentials, vault, workspaces, plugins, root config, and canonical .git.
-        real_home = Path(os.path.expanduser("~"))
-        hide_dirs = [
-            real_home / ".ssh",
-            real_home / ".config" / "gh",
-            real_home / ".config" / "loam",
-            lc.HOME / ".ssh",
-            lc.HOME / ".config" / "gh",
-            lc.HOME / ".config" / "loam",
-            lc.VAULT,
-            lc.WORKSPACES,
-            lc.PLUGINS,
-            Path("/etc/loam"),
-            repo / ".git",
-        ]
-        keep_open = [tree, job_dir]
-        seen_hide: list[Path] = []
-        for hdir in hide_dirs:
-            if not hdir.is_dir() or hdir in seen_hide:
-                continue
-            if any(k == hdir or hdir in k.parents for k in keep_open):
-                continue
-            seen_hide.append(hdir)
-            steps.append(f"mount -t tmpfs -o ro,size=64k,mode=0555 loam-handoff-hide {_q(str(hdir))}")
-
-        # Lock host dotfiles, local bin, MCP venv, and the clone's own .git/config & hooks read-only.
-        lock_ro = [
-            real_home / ".gitconfig",
-            real_home / ".bashrc",
-            real_home / ".profile",
-            real_home / ".bash_profile",
-            real_home / ".zshenv",
-            lc.LOCAL_BIN,
-            lc.MCP_VENV,
-            tree / ".git" / "config",
-            tree / ".git" / "hooks",
-        ]
-        seen_ro: set[Path] = set()
-        for rpath in lock_ro:
-            if rpath in seen_ro or not rpath.exists():
-                continue
-            if any(rpath == h or h in rpath.parents for h in seen_hide):
-                continue
-            seen_ro.add(rpath)
-            steps += read_only(rpath)
-
     for i in range(len(staged)):
         steps.append(f"umount {_q(f'{stage_root}/{i}')}")
     # Isolate the optional cleanup failure so it cannot mask a failed mount.
@@ -1314,45 +1161,25 @@ def wall_script(project: eng.Project, record: dict, job_dir: Path,
 
 
 def walled(project: eng.Project, record: dict, job_dir: Path,
-           argv: list[str], protect: list[Path] = (), *,
-           handoff_seal: bool = False) -> list[str]:
+           argv: list[str], protect: list[Path] = ()) -> list[str]:
     """`argv`, run behind the wall as this user with this environment."""
     uid, gid = os.getuid(), os.getgid()
-    script = wall_script(project, record, job_dir, list(protect), handoff_seal=handoff_seal)
+    script = wall_script(project, record, job_dir, list(protect))
     if project.platform:
         # sudo resets PATH to its secure_path and may reset HOME; both are
         # put back for the CLI by name rather than trusted to survive. Fall
         # back to the inherited PATH/HOME when sudo-rs ignores bare
         # --preserve-env so PATH is never cleared to empty.
-        if handoff_seal:
-            # Conflict-handoff jobs carry untrusted contributor PR code: drop
-            # privilege escalation (`--no-new-privs` blocks sudo/nsenter),
-            # isolate PIDs, and strip GitHub env tokens.
-            back = (f"exec setpriv --reuid={uid} --regid={gid} --init-groups "
-                    f"--no-new-privs -- "
-                    f"env -u GH_TOKEN -u GITHUB_TOKEN "
-                    f"PATH=\"${{LOAM_WALL_PATH:-$PATH}}\" "
-                    f"HOME=\"${{LOAM_WALL_HOME:-$HOME}}\" "
-                    f"LOAM_WALLED=handoff \"$@\"")
-            prefix = ["sudo", "-n", "--preserve-env", "unshare", "-mpf",
-                      "--mount-proc", "--propagation", "private"]
-        else:
-            back = (f"exec setpriv --reuid={uid} --regid={gid} --init-groups -- "
-                    f"env PATH=\"${{LOAM_WALL_PATH:-$PATH}}\" "
-                    f"HOME=\"${{LOAM_WALL_HOME:-$HOME}}\" "
-                    f"LOAM_WALLED=platform \"$@\"")
-            prefix = ["sudo", "-n", "--preserve-env", "unshare", "-m",
-                      "--propagation", "private"]
+        back = (f"exec setpriv --reuid={uid} --regid={gid} --init-groups -- "
+                f"env PATH=\"${{LOAM_WALL_PATH:-$PATH}}\" "
+                f"HOME=\"${{LOAM_WALL_HOME:-$HOME}}\" "
+                f"LOAM_WALLED=platform \"$@\"")
+        prefix = ["sudo", "-n", "--preserve-env", "unshare", "-m",
+                  "--propagation", "private"]
     else:
-        if handoff_seal:
-            back = (f"exec unshare -U --map-user={uid} --map-group={gid} "
-                    f"setpriv --no-new-privs -- "
-                    f"env -u GH_TOKEN -u GITHUB_TOKEN LOAM_WALLED=handoff \"$@\"")
-            prefix = ["unshare", "-Urmnpf", "--mount-proc", "--propagation", "private"]
-        else:
-            back = (f"exec unshare -U --map-user={uid} --map-group={gid} -- "
-                    f"env LOAM_WALLED=project \"$@\"")
-            prefix = ["unshare", "-Urm", "--propagation", "private"]
+        back = (f"exec unshare -U --map-user={uid} --map-group={gid} -- "
+                f"env LOAM_WALLED=project \"$@\"")
+        prefix = ["unshare", "-Urm", "--propagation", "private"]
     return prefix + ["sh", "-c", f"{script} && {back}", "loam-wall", *argv]
 
 
@@ -1361,8 +1188,7 @@ def wall_env() -> dict[str, str]:
             "LOAM_WALL_HOME": os.environ.get("HOME") or str(lc.HOME)}
 
 
-def wall_check(project: eng.Project, record: dict, job_dir: Path,
-               *, handoff_seal: bool = False) -> str | None:
+def wall_check(project: eng.Project, record: dict, job_dir: Path) -> str | None:
     """Raise the wall around a probe before the session: why it cannot be
     raised, or None. A job whose wall fails does not run unwalled."""
     if project.record.get("vault_write") is True and project.vault_write_dir() is None:
@@ -1371,9 +1197,7 @@ def wall_check(project: eng.Project, record: dict, job_dir: Path,
     probe = (f"touch {_q(str(tree / '.loam-wall-probe'))} && "
              f"rm {_q(str(tree / '.loam-wall-probe'))} && "
              f"! touch {_q(str(canonical(project) / '.loam-wall-probe'))} 2>/dev/null")
-    probe_argv = (walled(project, record, job_dir, ["sh", "-c", probe], handoff_seal=True)
-                  if handoff_seal else walled(project, record, job_dir, ["sh", "-c", probe]))
-    out = subprocess.run(probe_argv,
+    out = subprocess.run(walled(project, record, job_dir, ["sh", "-c", probe]),
                          capture_output=True, text=True, check=False,
                          env={**os.environ, **wall_env()}, timeout=60)
     if out.returncode == 0:
@@ -1507,187 +1331,31 @@ def _wait_with_progress(proc: subprocess.Popen, out_path: Path,
             continue
 
 
-def untrusted_test_argv(project: eng.Project, tree: Path, command: str,
-                        stage_dir: Path) -> tuple[list[str], str]:
-    """Build an allowlist-sealed test invocation for untrusted contributed code.
-
-    Exports HEAD via `git archive` (stripping all host `.git/config`,
-    `.git/hooks`, and object alternates), then runs inside an unprivileged
-    user + mount + network + PID namespace (`unshare -Urmnpf --mount-proc`)
-    with:
-      - `$HOME` replaced wholesale by a disposable RAM tmpfs (hiding `~/.ssh`,
-        `~/.config/gh`, `~/.config/loam`, provider credentials, dotfiles,
-        `~/.local/bin`, vault, plugins, workspaces, state, and real `.git`),
-      - `MCP_VENV` and `uv` (if present) bind-mounted read-only,
-      - `/etc/loam` and `/run/user/<uid>` masked with empty read-only tmpfs,
-      - `/tmp` replaced by a fresh disposable tmpfs with a synthetic
-        `/tmp/seal-loam.toml`,
-      - loopback-only network (`ip link set lo up`),
-      - `setpriv --no-new-privs` (blocks `sudo`/setuid) and `env -i`.
-    """
-    uid, gid = os.getuid(), os.getgid()
-    real_home = Path(os.path.expanduser("~"))
-    src_dir = stage_dir / "src"
-    src_dir.mkdir(parents=True, exist_ok=True)
-
-    # Export clean tracked files from HEAD with zero git hooks/config/alternates.
-    archive = subprocess.run(
-        ["git", "-C", str(tree), "archive", "--format=tar", "HEAD"],
-        capture_output=True, check=False, timeout=180,
-    )
-    if archive.returncode != 0:
-        raise WorktreeError(
-            f"`git archive HEAD` in {tree} failed: "
-            f"{archive.stderr.decode('utf-8', 'replace').strip()[:300]}"
-        )
-    unpack = subprocess.run(
-        ["tar", "-xf", "-", "-C", str(src_dir)],
-        input=archive.stdout, capture_output=True, check=False, timeout=180,
-    )
-    if unpack.returncode != 0:
-        raise WorktreeError(
-            f"unpacking clean test tree failed: "
-            f"{unpack.stderr.decode('utf-8', 'replace').strip()[:300]}"
-        )
-
-    venv_stage = stage_dir / "venv"
-    uv_stage = stage_dir / "uv"
-    has_venv = lc.MCP_VENV.is_dir()
-    uv_host = lc.LOCAL_BIN / "uv"
-    has_uv = uv_host.is_file()
-    if has_venv:
-        venv_stage.mkdir(parents=True, exist_ok=True)
-    if has_uv:
-        uv_stage.touch()
-
-    work_dir = (real_home / "agents") if project.platform else (real_home / "work")
-    seal_cfg = (
-        f'user = "{lc.USER}"\n'
-        f"[paths]\n"
-        f'home = "{real_home}"\n'
-        f'vault = "{real_home / "vault"}"\n'
-        f'ai_labs = "{real_home / "ai-labs"}"\n'
-        f'plugins = "{real_home / "plugins"}"\n'
-        f'state = "{real_home / ".local" / "state" / "loam"}"\n'
-        f'jobs = "{real_home / ".local" / "state" / "loam" / "jobs"}"\n'
-    )
-    seal_cfg_stage = stage_dir / "seal-loam.toml"
-    seal_cfg_stage.write_text(seal_cfg, encoding="utf-8")
-
-    steps: list[str] = []
-    if has_venv:
-        steps.append(f"mount --bind -o ro {_q(str(lc.MCP_VENV))} {_q(str(venv_stage))}")
-    if has_uv:
-        steps.append(f"mount --bind -o ro {_q(str(uv_host))} {_q(str(uv_stage))}")
-
-    # Replace $HOME wholesale with a fresh disposable tmpfs.
-    steps.append(f"mount -t tmpfs -o size=1g,mode=0700 loam-seal-home {_q(str(real_home))}")
-    if lc.HOME != real_home and not lc.HOME.is_relative_to(real_home) and not lc.HOME.is_relative_to(Path("/tmp")) and lc.HOME.is_dir():
-        steps.append(f"mount -t tmpfs -o ro,size=64k,mode=0555 loam-seal-lchome {_q(str(lc.HOME))}")
-
-    # Populate disposable $HOME with clean candidate tree + synthetic 1-commit git repo.
-    seal_email = f"seal+{uid}@seal.invalid"
-    steps += [
-        f"mkdir -p {_q(str(work_dir))} {_q(str(real_home / 'vault'))} "
-        f"{_q(str(real_home / 'ai-labs'))} {_q(str(real_home / 'plugins'))} "
-        f"{_q(str(real_home / '.local' / 'state' / 'loam' / 'jobs'))} "
-        f"{_q(str(real_home / '.local' / 'bin'))}",
-        f"cp -a {_q(str(src_dir))}/. {_q(str(work_dir))}/",
-        f"git -C {_q(str(work_dir))} init -q -b main",
-        f"git -C {_q(str(work_dir))} -c user.name='Loam Test' -c user.email={_q(seal_email)} add -A",
-        f"git -C {_q(str(work_dir))} -c user.name='Loam Test' -c user.email={_q(seal_email)} commit -q --allow-empty -m 'test candidate'",
-    ]
-
-    if has_venv:
-        venv_dst_home = real_home / ".local" / "share" / "loam" / "mcp-venv"
-        steps += [
-            f"mkdir -p {_q(str(venv_dst_home))}",
-            f"mount --bind -o ro {_q(str(venv_stage))} {_q(str(venv_dst_home))}",
-        ]
-        if project.platform:
-            venv_dst_tree = work_dir / "mcp" / ".venv"
-            steps += [
-                f"mkdir -p {_q(str(venv_dst_tree))}",
-                f"mount --bind -o ro {_q(str(venv_stage))} {_q(str(venv_dst_tree))}",
-            ]
-        steps.append(f"umount {_q(str(venv_stage))}")
-    if has_uv:
-        uv_dst = real_home / ".local" / "bin" / "uv"
-        steps += [
-            f"touch {_q(str(uv_dst))}",
-            f"mount --bind -o ro {_q(str(uv_stage))} {_q(str(uv_dst))}",
-            f"umount {_q(str(uv_stage))}",
-        ]
-
-    # Copy synthetic config into disposable $HOME before replacing /tmp.
-    cfg_in_home = real_home / ".seal-loam.toml"
-    steps.append(f"cp {_q(str(seal_cfg_stage))} {_q(str(cfg_in_home))}")
-
-    # Mask /etc/loam, /run/user/<uid>, and any out-of-HOME grants dir with empty ro tmpfs.
-    for mask_dir in (Path("/etc/loam"), Path(f"/run/user/{uid}"), *_grants_seal_dirs()):
-        if not mask_dir.is_dir():
-            continue
-        if mask_dir == real_home or mask_dir.is_relative_to(real_home) or mask_dir.is_relative_to(Path("/tmp")):
-            continue
-        steps.append(f"mount -t tmpfs -o ro,size=64k,mode=0555 loam-sealed {_q(str(mask_dir))}")
-
-    # Replace /tmp with a fresh disposable tmpfs and bring up loopback only.
-    steps += [
-        "mount -t tmpfs -o size=1g,mode=1777 loam-seal-tmp /tmp",
-        f"mv {_q(str(cfg_in_home))} /tmp/seal-loam.toml",
-        "mkdir -p /tmp/loam-locks",
-        "ip link set lo up",
-    ]
-
-    clean_path = f"{real_home / '.local' / 'bin'}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    inner_cmd = _shell_term_wrapper(command)
-    steps.append(
-        f"cd {_q(str(work_dir))} && "
-        f"exec unshare -U --map-user={uid} --map-group={gid} "
-        f"setpriv --no-new-privs -- "
-        f"env -i PATH={_q(clean_path)} HOME={_q(str(real_home))} "
-        f"USER={_q(lc.USER)} TMPDIR=/tmp LANG=C.UTF-8 "
-        f"LOAM_OFFLINE=1 LOAM_CONFIG=/tmp/seal-loam.toml LOAM_LOCK_DIR=/tmp/loam-locks "
-        f"sh -c {_q(inner_cmd)}"
-    )
-    script = " && ".join(steps)
-    return ["unshare", "-Urmnpf", "--mount-proc", "sh", "-c", script], "/"
-
-
-def run_tests(project: eng.Project, tree: Path, *,
-              untrusted: bool = False) -> tuple[bool | None, str, str]:
+def run_tests(project: eng.Project, tree: Path) -> tuple[bool | None, str, str]:
     """(passed, the command, the output's tail). None when there is no test
-    command to run, which a landing treats as a failure to be reported.
-
-    When ``untrusted`` is True (carrying over an accepted outside PR), executes
-    inside the allowlist seal (`untrusted_test_argv`) so contributed code can
-    neither read host credentials nor write any persistent host file."""
+    command to run, which a landing treats as a failure to be reported."""
     command = test_command(project)
     if not command:
         return None, "", ""
+    if project.platform:
+        (tree / "mcp" / ".venv").mkdir(parents=True, exist_ok=True)
+        argv, cwd = platform_argv(tree, command), str(tree)
+    else:
+        argv, cwd = ["sh", "-c", _shell_term_wrapper(command)], str(tree)
+    argv = low_priority_argv(argv)
+    # The test command runs project code. Strip job restrictions and inherited credentials.
+    env = {k: v for k, v in os.environ.items()
+           if k != "CLAUDE_PROJECT_DIR"
+           and not k.startswith(("LOAM_JOB_", "LOAM_WALL"))
+           and not is_credential(k)}
+    # Offline mode also covers credentials loaded from files.
+    env["LOAM_OFFLINE"] = "1"
     # Isolate test locks from the job and other live holders.
     locks = Path(tempfile.mkdtemp(prefix="loam-test-locks-"))
-    stage_dir: Path | None = None
+    env["LOAM_LOCK_DIR"] = str(locks)
+    env.pop("LOAM_LIVE_LOCKS", None)
+    out_path = locks / "test-output.log"
     try:
-        if untrusted:
-            stage_dir = Path(tempfile.mkdtemp(prefix="loam-untrusted-test-"))
-            argv, cwd = untrusted_test_argv(project, tree, command, stage_dir)
-        elif project.platform:
-            (tree / "mcp" / ".venv").mkdir(parents=True, exist_ok=True)
-            argv, cwd = platform_argv(tree, command), str(tree)
-        else:
-            argv, cwd = ["sh", "-c", _shell_term_wrapper(command)], str(tree)
-        argv = low_priority_argv(argv)
-        # The test command runs project code. Strip job restrictions and inherited credentials.
-        env = {k: v for k, v in os.environ.items()
-               if k != "CLAUDE_PROJECT_DIR"
-               and not k.startswith(("LOAM_JOB_", "LOAM_WALL"))
-               and not is_credential(k)}
-        # Offline mode also covers credentials loaded from files.
-        env["LOAM_OFFLINE"] = "1"
-        env["LOAM_LOCK_DIR"] = str(locks)
-        env.pop("LOAM_LIVE_LOCKS", None)
-        out_path = locks / "test-output.log"
         with open(out_path, "wb") as out_file:
             proc = subprocess.Popen(
                 argv, cwd=cwd, stdout=out_file, stderr=subprocess.STDOUT,
@@ -1716,8 +1384,6 @@ def run_tests(project: eng.Project, tree: Path, *,
         return proc.returncode == 0, command, tail(out)
     finally:
         shutil.rmtree(locks, ignore_errors=True)
-        if stage_dir is not None:
-            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1902,12 +1568,33 @@ def ensure_local_main(repo: Path) -> str | None:
     return f"made `{MAIN}` at {head[:7]}, the release this install runs"
 
 
+def sync_hold_path(repo: Path) -> Path:
+    """Marker file placed inside canonical `.git/` only when a post-merge
+    carry-over verification fails (`tree_mismatch`, `commit_mismatch`, or
+    `merged_sync_failed`). Never created during ordinary operations."""
+    git_dir = repo / ".git"
+    return (git_dir if git_dir.is_dir() else repo) / "loam-sync-hold.json"
+
+
 def sync_with_origin(repo: Path) -> str | None:
     """Bring the canonical `main` up to `origin/main` if it is behind. Returns
     why it could not, or None. A fetch that fails is not a refusal -- the
     push will say so if the remote moved -- but a `main` that has diverged
     from its remote is, because no merge here may rewrite either. A release
     install's own `main` is never synced (``local_main``)."""
+    hold = sync_hold_path(repo)
+    if hold.is_file():
+        detail = ""
+        try:
+            info = json.loads(hold.read_text(encoding="utf-8"))
+            detail = str(info.get("message") or info.get("code") or "").strip()
+        except (OSError, ValueError):
+            pass
+        return (
+            f"the canonical {MAIN} sync is held ({hold.name}"
+            + (f": {detail}" if detail else "")
+            + "); a person must inspect local main vs origin/main and remove that file before landing"
+        )
     if not has_remote(repo) or local_main(repo):
         return None
     if git(repo, "fetch", "--quiet", "origin", MAIN, check=False,
@@ -2200,8 +1887,7 @@ def land(project: eng.Project, record: dict, message: str, *,
          keep_tree: bool = False, say=None, release: str | None = None,
          title: str | None = None, summary: str = "",
          target_pr: int | None = None, reply: str = "",
-         cancelled=None, accepted: dict | None = None,
-         github_merge=None) -> dict:
+         cancelled=None) -> dict:
     """Land the job's branch on `main` (``_land_once``), with the memory note
     kept out of the way of the work (the section above). Same result, and
     ``memory_held`` ({"reason", "detail", "patch"}) when the note did not
@@ -2209,9 +1895,9 @@ def land(project: eng.Project, record: dict, message: str, *,
     say = say or (lambda _text: None)
     kw = dict(keep_tree=keep_tree, say=say, release=release, title=title,
               summary=summary, target_pr=target_pr, reply=reply,
-              cancelled=cancelled, accepted=accepted, github_merge=github_merge)
+              cancelled=cancelled)
     tree, branch = Path(record["path"]), record["branch"]
-    if project.pull_request or not tree.is_dir() or accepted is not None:
+    if project.pull_request or not tree.is_dir():
         return _land_once(project, record, message, **kw)
     try:
         committed = commit_memory(project, tree, say)
@@ -2283,8 +1969,7 @@ def _land_once(project: eng.Project, record: dict, message: str, *,
                keep_tree: bool = False, say=None, release: str | None = None,
                title: str | None = None, summary: str = "",
                target_pr: int | None = None, reply: str = "",
-               cancelled=None, accepted: dict | None = None,
-               github_merge=None) -> dict:
+               cancelled=None) -> dict:
     """Land the job's branch on `main`. Always returns a result, never raises:
 
         state    landed | nothing | not_landed
@@ -2362,15 +2047,11 @@ def _land_once(project: eng.Project, record: dict, message: str, *,
                     return result
                 _land_tested(project, repo, tree, branch, message, keep_tree,
                              result, say, record, cancelled, lock, finish,
-                             require_tests=bool(release) or accepted is not None,
-                             retry_lock=None, accepted=accepted,
-                             github_merge=github_merge)
+                             require_tests=bool(release), retry_lock=None)
         else:
             _land_tested(project, repo, tree, branch, message, keep_tree,
                          result, say, record, cancelled, lock, finish,
-                         require_tests=bool(release) or accepted is not None,
-                         retry_lock=queue_lock, accepted=accepted,
-                         github_merge=github_merge)
+                         require_tests=bool(release), retry_lock=queue_lock)
         rel = result.get("release") or {}
         if project.platform and rel.get("state") == "pushed" and rel.get("sha"):
             gh_rel = _publish_github_release(repo, rel["tag"], rel["sha"], say=say)
@@ -2798,8 +2479,7 @@ def canonical_ready(repo: Path, result: dict) -> bool:
 
 
 def _prepare(project, repo, tree, branch, message, result, say, record, want,
-             locked=False, *, require_tests: bool = False,
-             accepted: dict | None = None):
+             locked=False, *, require_tests: bool = False):
     """Merge the branch into `main` as it stands now and test the merged
     tree, touching nothing but the job's tree. Returns ``(main_sha, tip,
     merged)``: ``merged`` is None when the branch has nothing `main` lacks,
@@ -2814,8 +2494,7 @@ def _prepare(project, repo, tree, branch, message, result, say, record, want,
             f"`{MAIN}` was rewritten since this job began, and replaying the "
             f"job's own commits onto it stopped: {replay}"))
         return None
-    if settle_commits(want, repo, tree, branch, main_sha, say, result,
-                      accepted=accepted):
+    if settle_commits(want, repo, tree, branch, main_sha, say, result):
         result["reauthored"] = True
     tip = branch_tip(tree, branch)
     result["head"] = head_note(tree, branch)
@@ -2865,8 +2544,7 @@ def _prepare(project, repo, tree, branch, message, result, say, record, want,
         # Only what this landing adds is read: a commit
         # already on `main` is the push's to report, not this job's.
         held = push_gate(repo, main_sha, head=merged, objects=tree,
-                         expected=(want["name"], want["email"]),
-                         accepted=accepted)
+                         expected=(want["name"], want["email"]))
         if held:
             back_to_branch(tree, branch, merged, result, force=True)
             result.update(reason="gate", gate=held, main=main_sha, detail=(
@@ -2882,16 +2560,10 @@ def _prepare(project, repo, tree, branch, message, result, say, record, want,
         back_to_branch(tree, branch, merged, result)
         return main_sha, tip, merged
     step = "branch_tests" if which == "branch" else "merge_tests"
-    use_untrusted = accepted is not None
     say(f"landing: testing the {which} ({merged[:7]})"
-        + (" (untrusted allowlist seal)" if use_untrusted else "")
         + ("" if locked else ", outside the live lock"))
     with timed_add(result, step):
-        passed, command, out_text = (
-            run_tests(project, tree, untrusted=True)
-            if use_untrusted
-            else run_tests(project, tree)
-        )
+        passed, command, out_text = run_tests(project, tree)
     timed_out = passed is False and is_test_timeout(out_text)
     result["test"] = {"command": command, "passed": passed, "tail": out_text,
                       "tree": which, **({"timed_out": True} if timed_out else {})}
@@ -2913,11 +2585,7 @@ def _prepare(project, repo, tree, branch, message, result, say, record, want,
         # tested now, and only now that the merge has failed.
         say("landing: the merge fails its tests; testing the branch alone")
         with timed_add(result, "branch_tests"):
-            b_passed, b_command, b_out = (
-                run_tests(project, tree, untrusted=True)
-                if use_untrusted
-                else run_tests(project, tree)
-            )
+            b_passed, b_command, b_out = run_tests(project, tree)
         if b_passed is False and is_test_timeout(b_out):
             # Preserve the real merge failure instead of burying it under a
             # branch-check timeout.
@@ -2953,8 +2621,7 @@ def _finish_nothing(project, record, keep_tree, result, main_sha) -> None:
 
 
 def _finish_landed(project, repo, tree, branch, keep_tree, result, say,
-                   record, cancelled, tip, merged, expected, *,
-                   accepted: dict | None = None, github_merge=None) -> None:
+                   record, cancelled, tip, merged, expected) -> None:
     """Under the lock, with `main` where the tested merge was made: move the
     branch and then `main` to the tested commit, merge the memory, push.
     A commit made on the branch since ``tip`` was tested is carried onto
@@ -2975,48 +2642,6 @@ def _finish_landed(project, repo, tree, branch, keep_tree, result, say,
     if stop_for_cancel(cancelled, result, say):
         # The branch may be on the merge; the branch is what is kept.
         git(tree, "checkout", "--quiet", "-f", branch, check=False)
-        return
-    if github_merge is not None:
-        # Accepted PR clean rebase path: GitHub executes the rebase merge so
-        # the pull request is marked `merged: true`, verifies the resulting
-        # `origin/main` tree OID BEFORE moving local `main`, and only then
-        # fast-forwards local `main`.
-        main_before = rev(repo, MAIN) or ""
-        with timed(result, "push"):
-            gh_res = github_merge(repo, main_before, merged, accepted)
-        if (not isinstance(gh_res, dict) or not gh_res.get("ok")
-                or gh_res.get("tree_matched") is not True):
-            if isinstance(gh_res, dict):
-                code = str(gh_res.get("code") or (
-                    "tree_mismatch" if gh_res.get("tree_matched") is False else "push"
-                ))
-                detail = str(gh_res.get("detail") or "GitHub merge failed")
-                result.update(
-                    state="not_landed",
-                    reason=code,
-                    code=code,
-                    detail=detail,
-                    merged_on_github=bool(gh_res.get("merged_on_github", False)),
-                    tree_matched=gh_res.get("tree_matched"),
-                    sha=gh_res.get("sha"),
-                )
-            else:
-                result.update(state="not_landed", reason="push", detail=str(gh_res))
-            return
-        result.update(
-            state="landed",
-            sha=gh_res.get("sha") or rev(repo, MAIN),
-            pushed=True,
-            merged_on_github=bool(gh_res.get("merged_on_github", True)),
-            merge_method=gh_res.get("merge_method") or "rebase",
-            tree_matched=True,
-        )
-        result["memory"] = merge_memory_back(project, record)
-        backup = push_backup(repo)
-        if backup is not None:
-            result["backup"] = backup
-        if not keep_tree:
-            remove_tree(project, record, delete_branch=True)
         return
     if is_clone(tree):
         # The one write into the canonical repository a job's work causes:
@@ -3040,7 +2665,7 @@ def _finish_landed(project, repo, tree, branch, keep_tree, result, say,
         result["local_only"] = True     # a release install's own main
     elif has_remote(repo):
         with timed(result, "push"):
-            result["pushed"] = push_origin(project, expected=expected, accepted=accepted)
+            result["pushed"] = push_origin(project, expected=expected)
         now = rev(repo, MAIN)
         if now and now != merged:
             # The push re-authored landed commits (``reauthor_landed``): the
@@ -3060,8 +2685,7 @@ def _finish_landed(project, repo, tree, branch, keep_tree, result, say,
 
 def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                  say, record, cancelled, lock, finish, *,
-                 require_tests: bool = False, retry_lock=None,
-                 accepted: dict | None = None, github_merge=None) -> None:
+                 require_tests: bool = False, retry_lock=None) -> None:
     """A `main`-merging landing; see the section above."""
     result["retests"] = 0
     result["tested_under_lock"] = False
@@ -3081,7 +2705,7 @@ def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                     return
                 ready = _prepare(project, repo, tree, branch, message, result,
                                  say, record, want, locked=True,
-                                 require_tests=require_tests, accepted=accepted)
+                                 require_tests=require_tests)
                 if ready is None:
                     return
                 main_sha, tip, merged = ready
@@ -3089,15 +2713,14 @@ def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                     _finish_nothing(project, record, keep_tree, result, main_sha)
                 else:
                     _finish_landed(project, repo, tree, branch, keep_tree,
-                                   result, say, record, cancelled, tip, merged, expected,
-                                   accepted=accepted, github_merge=github_merge)
+                                   result, say, record, cancelled, tip, merged, expected)
                 finish()
             return
 
         if stop_for_cancel(cancelled, result, say):
             return
         ready = _prepare(project, repo, tree, branch, message, result, say,
-                         record, want, require_tests=require_tests, accepted=accepted)
+                         record, want, require_tests=require_tests)
         if (ready is None and result.get("reason") == "test_timeout"
                 and not retried_timeout and retry_lock is not None):
             retried_timeout = True
@@ -3110,8 +2733,7 @@ def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                 result["reason"] = None
                 result.pop("main", None)
                 ready = _prepare(project, repo, tree, branch, message, result,
-                                 say, record, want, require_tests=require_tests,
-                                 accepted=accepted)
+                                 say, record, want, require_tests=require_tests)
         if ready is None:
             return
         main_sha, tip, merged = ready
@@ -3129,8 +2751,7 @@ def _land_tested(project, repo, tree, branch, message, keep_tree, result,
                     _finish_nothing(project, record, keep_tree, result, main_sha)
                 else:
                     _finish_landed(project, repo, tree, branch, keep_tree,
-                                   result, say, record, cancelled, tip, merged, expected,
-                                   accepted=accepted, github_merge=github_merge)
+                                   result, say, record, cancelled, tip, merged, expected)
                 finish()
                 return
         # Lost the race: the lock is already let go.
