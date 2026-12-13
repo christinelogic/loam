@@ -505,3 +505,20 @@ have never met.
   per-line **Copy**, `CLA 1.0 · DCO 1.1 · AGPL-3.0-only`, and a GitHub link).
   Stale pre-CLA previews set `agreement_changed: true` and block **Send**
   until the owner gets a fresh card.
+- **Plugin app-page contract (`/loam-app.css`, `/loam-app.js`, `window.loam`)**
+  (`src/app-page.js`, `src/server.js`, `public/app-bridge.js`, `public/app.js`,
+  `public/apps.css`): `/x/<id>/` app pages opt in via `<link rel="stylesheet" href="/loam-app.css">`
+  and `<script src="/loam-app.js">` for flash-free core fonts, tokens,
+  installed/Market "Try it" themes, matched `color-scheme`, `--reading-ground`,
+  `--loam-safe-top/right/bottom/left`, live theme sync (framed and standalone),
+  and structured host verbs (`loam.open` for `file`/`thread`/`app`/`settings`,
+  `loam.href`, `loam.draft`, `loam.framed`, `loam.theme`, `loam.onTheme`).
+  `createAppHostBridge()` accepts messages only from mounted same-origin `/x/`
+  `iframe.apps-embed` frames and tracks greeted frames in a `WeakSet` so
+  existing apps that omit the script receive zero unexpected `postMessage`s.
+  Because Loam's shell uses `body { zoom: var(--ui-scale) }` (0.9 default),
+  `/loam-app.css` never re-applies `--ui-scale`, and Playwright clicks inside
+  `iframe.apps-embed` should compute visual coordinates (`fRect + elRect * zoom`)
+  rather than relying on unscaled `frame.locator().click()`. See
+  `test/app-page.test.js`, `test/app-page-browser.mjs`, and
+  `docs/evidence/app-page-contract/README.md`.

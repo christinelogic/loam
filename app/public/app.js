@@ -78,7 +78,8 @@ import { startResumableUpload, reconcileUploads, cancelServerUpload } from './up
 import { markdown, strip } from './markdown.js'
 import { copyText } from './clipboard.js'
 import { appFrame, sameFrame } from './viewport.js'
-import { layoutPixels } from './scale.js'
+import { layoutPixels, uiScale } from './scale.js'
+import { createAppHostBridge, openSurface, consumePendingAppDraft } from './app-bridge.js'
 import { renderPanel, itemDescriptor, itemHref, itemFromURL, placeHref, placeFromURL, panelAncestors, sideFromURL, withSide, migratePanelURL } from './panel-items.js'
 import { createPanels, panelDOM, itemKey, readPanels } from './panels.js'
 import { mount as mountConversation } from './page/conversation.js'
@@ -91,7 +92,8 @@ import { configureErrorHandoff, createErrorTracker, askAgentButton, errorBanner,
 
 const lastClassicSession = rememberedSession()
 const store = createStore()
-const theme = createTheme(undefined, { changed: () => schedule(), onSaved: () => pluginLoader?.refresh() })
+let appHostBridge = null
+const theme = createTheme(undefined, { changed: () => { schedule(); appHostBridge?.sync() }, onSaved: () => pluginLoader?.refresh() })
 theme.apply()
 
 const root = document.getElementById('app')
@@ -1101,7 +1103,9 @@ async function continueWelcome() {
 function render() {
   beginErrorRenderPass()
   registry.emit('rendering', {})
+  const wasWide = state.wide
   state.wide = isWide()
+  if (wasWide !== state.wide) appHostBridge?.sync()
   appModalHistory.sync()
   panels.sync()
   state.collapsed = store.sidebarHidden || panels.tucked()
@@ -1982,6 +1986,107 @@ if (landedOn && !globalThis.location?.href) {
 if (panels.st.side) panels.focus('side')
 appModalHistory.restore()
 
+function appThemeState(frame) {
+  const el = document.documentElement
+  const look = el?.dataset?.look || 'latte'
+  const mode = el?.dataset?.theme === 'dark' ? 'dark' : 'light'
+  const options = {}
+  for (const attr of el?.attributes ?? []) {
+    if (attr.name.startsWith('data-option-')) options[attr.name.slice('data-option-'.length)] = attr.value
+  }
+  const frameKind = frame?.closest?.('.pane') ? 'pane' : 'phone'
+  const tryTheme = document.querySelector?.(`link[href^="/api/marketplace/${look}/theme.css"]`)
+    ? `/api/marketplace/${look}/theme.css` : null
+  const tryFonts = document.querySelector?.(`link[href^="/api/marketplace/${look}/fonts.css"]`)
+    ? `/api/marketplace/${look}/fonts.css` : null
+  let safe = { top: 0, right: 0, bottom: 0, left: 0 }
+  if (frameKind === 'phone' && typeof globalThis.getComputedStyle === 'function' && el) {
+    const cs = getComputedStyle(el)
+    const scale = uiScale() || 1
+    const px = (name) => {
+      const n = parseFloat(cs.getPropertyValue(name))
+      return Number.isFinite(n) && n > 0 ? Math.round(n / scale) : 0
+    }
+    safe = { top: 0, right: px('--safe-inset-right'), bottom: px('--safe-inset-bottom'), left: px('--safe-inset-left') }
+  }
+  return { look, mode, options, frame: frameKind, themeCss: tryTheme, fontsCss: tryFonts, safe }
+}
+
+async function openAppHostTarget(resolved, { where = 'auto', originPanel = 'main' } = {}) {
+  if (state.sheet) page.closeSheet()
+  if (resolved.kind === 'settings') {
+    const modal = modalFromURL(new URL(resolved.href, globalThis.location?.origin || 'http://placeholder'))
+    if (modal) openModalAddress(modal)
+    return
+  }
+  const surface = openSurface({ where, originPanel, canSide: Boolean(panels.available()) })
+  if (resolved.kind === 'thread') {
+    panels[surface === 'side' ? 'openSide' : 'openMain']({
+      kind: 'thread',
+      id: resolved.id,
+      message: resolved.message,
+      focusMessage: Boolean(resolved.message),
+    })
+    return
+  }
+  if (resolved.kind === 'app') {
+    panels[surface === 'side' ? 'openSide' : 'openMain']({
+      kind: 'app',
+      url: resolved.url,
+      recordOpen: true,
+    })
+    return
+  }
+  if (resolved.kind === 'file') {
+    if (!resolved.path) {
+      if (surface === 'side' && panels.available()) {
+        panels.openSide({ kind: 'directory', id: filesHref(resolved.root, '') })
+      } else {
+        page.goFiles(resolved.root, '', { isFile: false, panelLink: true })
+      }
+      return
+    }
+    let row = null
+    let folder = false
+    if (!resolved.root.startsWith('@')) {
+      try {
+        row = await page.files.stat(resolved.root, resolved.path)
+        folder = isFolder(row)
+      } catch { /* Missing file: open as file so Files renders its calm 404 screen. */ }
+    }
+    if (folder) {
+      if (surface === 'side' && panels.available()) {
+        panels.openSide({ kind: 'directory', id: filesHref(resolved.root, resolved.path) })
+      } else {
+        page.goFiles(resolved.root, resolved.path, { isFile: false, row, panelLink: true })
+      }
+      return
+    }
+    panels[surface === 'side' ? 'openSide' : 'openMain']({
+      kind: 'file',
+      root: resolved.root,
+      path: resolved.path,
+      row,
+      fragment: resolved.heading,
+    })
+  }
+}
+
+function openAppHostDraft({ agent, text }) {
+  if (state.sheet) page.closeSheet()
+  coreScope.commands.run('section.open', { id: 'chats' })
+  coreScope.commands.run('chat.draft', { agent, text })
+}
+
+appHostBridge = createAppHostBridge({
+  getThemeState: appThemeState,
+  openTarget: openAppHostTarget,
+  openDraft: openAppHostDraft,
+})
+
+const pendingAppDraft = !onboarding.needed && landingURL.pathname === '/' ? consumePendingAppDraft() : null
+if (pendingAppDraft) openAppHostDraft(pendingAppDraft)
+
 function activeVisibleThreads() {
   if (document.visibilityState !== 'visible') return []
   if (authExpired() || onboarding.needed || state.sheet) return []
@@ -2037,6 +2142,7 @@ if ('serviceWorker' in navigator) {
 window.addEventListener('loam:signin', () => {
   clearInterval(pageHeartbeat); clearInterval(loginHeartbeat)
   notifications.stopPresence()
+  appHostBridge?.dispose()
   running.stop(); threads.pause(); sidePanel.threads.pause(); registry.emit('page.leaving', {}); pluginLoader.dispose()
   schedule()
 })

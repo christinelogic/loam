@@ -1,3 +1,8 @@
+:root {
+  --safe-inset-right: env(safe-area-inset-right, 0px);
+  --safe-inset-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-inset-left: env(safe-area-inset-left, 0px);
+}
 .apps-page,.apps-frame { flex:1; min-width:0; min-height:0; background:var(--paper-pane); color:var(--paper-ink); }
 .apps-page { overflow:auto; padding:32px; }
 .apps-page h1 { margin:0 0 32px; font-size:32px; }

@@ -1,0 +1,86 @@
+[
+  {
+    "scene": "apps-theme",
+    "width": 390,
+    "look": "latte",
+    "mode": "light",
+    "radiusPill": "999px",
+    "fontDisplay": "Caprasimo, Georgia, serif"
+  },
+  {
+    "scene": "apps-theme",
+    "width": 390,
+    "look": "latte",
+    "mode": "dark",
+    "radiusPill": "999px",
+    "fontDisplay": "Caprasimo, Georgia, serif"
+  },
+  {
+    "scene": "apps-theme",
+    "width": 390,
+    "look": "foundry",
+    "mode": "light",
+    "radiusPill": "8px",
+    "fontDisplay": "'Big Shoulders Display', Georgia, serif"
+  },
+  {
+    "scene": "apps-theme",
+    "width": 390,
+    "look": "foundry",
+    "mode": "dark",
+    "radiusPill": "8px",
+    "fontDisplay": "'Big Shoulders Display', Georgia, serif"
+  },
+  {
+    "scene": "apps-theme",
+    "width": 1440,
+    "look": "latte",
+    "mode": "light",
+    "radiusPill": "999px",
+    "fontDisplay": "Caprasimo, Georgia, serif"
+  },
+  {
+    "scene": "apps-theme",
+    "width": 1440,
+    "look": "latte",
+    "mode": "dark",
+    "radiusPill": "999px",
+    "fontDisplay": "Caprasimo, Georgia, serif"
+  },
+  {
+    "scene": "apps-theme",
+    "width": 1440,
+    "look": "foundry",
+    "mode": "light",
+    "radiusPill": "8px",
+    "fontDisplay": "'Big Shoulders Display', Georgia, serif"
+  },
+  {
+    "scene": "apps-theme",
+    "width": 1440,
+    "look": "foundry",
+    "mode": "dark",
+    "radiusPill": "8px",
+    "fontDisplay": "'Big Shoulders Display', Georgia, serif"
+  },
+  {
+    "scene": "framed-verbs-and-live-switch",
+    "width": 390,
+    "ok": true
+  },
+  {
+    "scene": "framed-verbs-and-live-switch",
+    "width": 1440,
+    "ok": true
+  },
+  {
+    "scene": "standalone-verbs-and-focus-refresh",
+    "width": 390,
+    "ok": true
+  },
+  {
+    "scene": "standalone-verbs-and-focus-refresh",
+    "width": 1440,
+    "ok": true
+  }
+]

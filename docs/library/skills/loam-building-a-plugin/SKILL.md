@@ -12,42 +12,9 @@ turned off in one tap, and can be shared by link. A change to Loam's code
 stays on this install, has to be merged with every release, and may stop an
 update until someone sorts it out (`loam-filing-a-bug-or-feature`).
 
-**Customising someone else’s plugin starts with a copy.** Find its current folder
-in Settings › Plugins. For a shipped plugin, copy it to `<owner plugins>/<id>/`.
-For a Market or link install, copy it to `<owner plugins>/_copies/<id>/`.
-Keep the folder name and manifest id to take over. If the owner wants both
-side by side, use a new folder directly under the owner’s plugins folder
-and give its manifest the same new id. Run `loam plugin track COPY_ID ORIGINAL_ID`
-as soon as you make the copy. This remembers the exact starting version for a
-Market, linked, preinstalled or shipped original. For an older copy, use
-`--link URL` with the exact starting release if the original has moved.
-Keep its `forked_from: original-id@version` in the manifest when sharing it.
-Loam recognises edits to an installed folder and same-id Market copies.
-A renamed copy made before tracking needs its original identified.
+**Customising someone else’s plugin starts with a copy.** Find its folder in Settings › Plugins: copy a shipped plugin to `<owner plugins>/<id>/`, or a Market/link install to `<owner plugins>/_copies/<id>/` (same folder name and id to take over; a new folder under `<owner plugins>/` with a new id to run side by side). Run `loam plugin track COPY_ID ORIGINAL_ID` immediately (or `--link URL` for an older copy whose original moved) and keep `forked_from: original-id@version` when sharing.
 
-**When a newer version is available**, Loam tells the owner's chosen attention
-agent. Run `loam plugin prepare COPY_ID`. It returns the starting folder,
-the person's folder as it was when you began, the incoming folder and a
-separate editable `folder`. The file lists show each side's changes, overlap
-and choices still to make. Read the files, using `git diff --no-index`
-between the snapshots for detail. Separate changes are already in the draft.
-For overlapping text, resolve the marked lines in the draft. For a binary,
-deletion or type change that needs a choice, the draft starts with the person's
-version. Preserve the copy's own id, theme selectors and settings. Try the
-draft's normal entry point. Run `loam plugin preview COPY_ID` to validate it
-and see any added access. Review that access with the owner too.
-
-Bring this to the owner in one chat. Say what they would see, what would
-stay theirs, and what you need them to choose. For example, “The new version
-adds reading tips. You chose green paper and the maker chose lavender.
-Shall I add the tips and keep your green, or leave everything as it is?”
-On their yes, finish the agreed draft, preview again, and run
-`loam plugin apply COPY_ID CONFIRM` with the returned token. Check the
-plugin in Settings and try it. If the files changed since the conversation,
-prepare or preview again and confirm any new choices. The response names
-the recovery folder containing the exact previous plugin and its record.
-On no, run `loam plugin skip COPY_ID VERSION`. The same version stays quiet.
-Either choice keeps the connection to the original for future releases.
+**When a newer version is available**, Loam notifies the owner’s attention agent. Run `loam plugin prepare COPY_ID` to get snapshots and an editable draft `folder` (use `git diff --no-index` for detail). Separate changes are already merged; resolve overlapping markers and binary/delete choices while preserving the copy’s id, theme selectors, and settings. Try the draft, run `loam plugin preview COPY_ID` to validate and inspect any added access, and bring the user-visible changes and choices to the owner in one chat. On yes, finish the draft, preview again, run `loam plugin apply COPY_ID CONFIRM` (which saves a recovery folder), and verify in Settings. On no, run `loam plugin skip COPY_ID VERSION`. Either choice keeps tracking future releases.
 
 A plugin is a folder whose name is its id. Its `PLUGIN.md` is the manifest
 (frontmatter) and the guide (the body, for a person and an agent).
@@ -76,51 +43,31 @@ touches:               # what it reaches, shown before install
 What it does and how to use it.
 ```
 
-`kind: theme` needs `theme.css`; an `app` is a server plugin that also has
-a row in Apps. A server plugin sleeps by default until the first request
-arrives on `/x/<id>/`, the share door `/s/<token>`, or its loopback
-`$LOAM_PLUGIN_URL`, and sleeps again after ten quiet minutes with no active
-request, stream or WebSocket in flight. Bind the port given in `PORT` /
-`LOAM_PLUGIN_PORT` and persist durable state to `$LOAM_PLUGIN_DATA` or
-`$LOAM_PLUGIN_PRIVATE`. Use `contributes.schedule.kind` for periodic
-background work. If a server genuinely needs to stay running continuously
-(for example an outbound bot connection or long-lived in-memory state),
-declare `server: { always_on: true }` in `PLUGIN.md` (plugins with an
-external `contributes.box.listener` stay on by default). Each server runs
-under a default `512M` memory cap (`MemoryMax=512M`, no swap); if a server
-or a subprocess it spawns (for example a typesetter or media tool) genuinely
-needs more, declare `server: { memory_max: 2G }` in `PLUGIN.md` (whole-number
-`M` or `G` size, from `64M` up to `8G`; the effective limit is also passed to
-the server in `$LOAM_PLUGIN_MEMORY_MAX`). If a Python server
-runs from a local virtual environment (for example `server: { run: .venv/bin/python server/main.py }`),
-keep `pyproject.toml` and `uv.lock` (or `requirements.txt`) in the plugin folder
-and keep `.venv/` out of git: Loam automatically rebuilds `.venv` on reconcile,
-scheduled run, or wake if it is missing or built for a different Python version
-(after a server move, OS upgrade, or restore), excludes recipe-backed `.venv`
-directories from update edit checks and version snapshots, carries `.venv`
-across updates when its lock/recipe files are unchanged (and rebuilds it when
-they change), and reports unrepairable environments in `loam status`
-and the health check. A plugin that calls a paid service names its provider in
-`keys:` (`- provider: openai`, with a `why`) instead of asking for a key of
-its own: the owner enters each key once in Settings › Connections › API keys, and Loam
-hands the plugin the keys it declared, in the file `$LOAM_PLUGIN_KEYS`
-names. A plugin can also add tools for agents, timers and settings
-through `contributes:`. The whole interface, field by field, is
-`docs/plugins.md` in Loam's repository; a small working example is
-`docs/examples/plugins/echo/`, and a real one with keys, an agent tool and
-settings is Images, built into Loam at `plugins/images/`.
+`kind: theme` needs `theme.css`; an `app` is a server plugin that also has a row in Apps. A server plugin sleeps until the first request arrives on `/x/<id>/`, `/s/<token>`, or loopback `$LOAM_PLUGIN_URL`, and sleeps again after ten quiet minutes with no active request, stream, or WebSocket. Bind `PORT` / `LOAM_PLUGIN_PORT` and persist durable state to `$LOAM_PLUGIN_DATA` or `$LOAM_PLUGIN_PRIVATE`. Use `contributes.schedule.kind` for periodic work; declare `server: { always_on: true }` only for genuinely continuous processes (`contributes.box.listener` stays on by default). Servers default to `MemoryMax=512M` (no swap); declare `server: { memory_max: 2G }` (`64M`–`8G`, passed as `$LOAM_PLUGIN_MEMORY_MAX`) only when needed. For a Python `.venv` (`server: { run: .venv/bin/python server/main.py }`), keep `pyproject.toml` + `uv.lock` (or `requirements.txt`) in the plugin and keep `.venv/` out of git: Loam rebuilds missing or Python-mismatched `.venv`s on reconcile/wake/schedule, carries healthy `.venv`s across unchanged updates, and reports broken ones in `loam status`. Declare paid API providers in `keys:` (`- provider: openai`, with `why`) so Loam reads them from Settings › Connections › API keys into `$LOAM_PLUGIN_KEYS`. Full manifest reference: `docs/plugins.md`; examples: `docs/examples/plugins/echo/` and `plugins/images/`.
 
-**Keep `agent.tool` servers light.** Every live conversation spawns its own
-copy of every enabled `agent.tool` stdio MCP server, so memory multiplies by
-open chats. Run the tool on plain `python3` and speak JSON-RPC 2.0 over
-stdin/stdout with only the Python standard library (~5–10 MB PSS at rest) —
-copy the pattern in `plugins/images/tools/images_mcp.py` or
-`plugins/sharing/tools/sharing_mcp.py`. Do not import the `mcp` / `pydantic`
-SDK (or run under `bin/mcp-python` just for it): that adds ~45 MB of private
-memory per chat before a tool is ever called. Defer heavy per-call imports
-(HTTP clients, parsers, SDKs) inside the tool handler so idle servers stay
-under ~10 MB, and run slow tool calls in a worker thread so `ping` and
-concurrent calls do not block each other.
+## An app's page
+
+An `app` serves its own HTML, CSS, and JS at `/x/<id>/` on Loam's own origin behind Loam's login (`/x/<id>` redirects to `/x/<id>/`; the server receives paths with `/x/<id>` stripped and `X-Forwarded-Prefix: /x/<id>`).
+
+Include Loam's stable theme and host bridge in `<head>`:
+
+```html
+<link rel="stylesheet" href="/loam-app.css" />
+<script src="/loam-app.js"></script>
+```
+
+- **`/loam-app.css`** loads Loam's core fonts, core tokens, every installed theme, matched `color-scheme`, `--reading-ground` (`--paper-pane` in a desktop pane; `--paper-page` on phone or standalone), `--loam-safe-top/right/bottom/left`, and a zero-specificity `:where(body)` baseline (`background`, `color`, `font-family`). No components or layout rules.
+- **`/loam-app.js`** sets `data-look`, `data-theme="light"|"dark"`, `data-option-*`, `data-loam-framed`, `data-loam-frame="pane"|"phone"|"standalone"`, and the active theme's display fonts before first paint; syncs live theme, mode, option, Market "Try it", and Sun changes while open (framed or standalone); updates `<meta name="theme-color">`; and defines `window.loam`.
+- **Stable tokens (`var(...)`, always defined light and dark — no fallback colours needed):** surfaces `--reading-ground`, `--paper-page`, `--paper-pane`, `--paper-raised`, `--paper-card`, `--paper-hover`, `--paper-hover-alpha`, `--paper-pressed`, `--paper-highlight`, `--paper-page-glass`, `--paper-pane-glass`; paper inks & rules `--paper-ink`, `--paper-ink-2`, `--paper-ink-3`, `--paper-rule`, `--paper-rule-strong`; latte controls (pair only with latte inks) `--latte-foam`, `--latte-track`, `--latte-hover`, `--latte-coffee`, `--latte-coffee-2`, `--latte-espresso`, `--latte-espresso-ink`, `--latte-espresso-hover`, `--latte-espresso-pressed`; accent/status/code `--signal-crema`, `--success`, `--warning`, `--danger`, `--destructive-button`, `--destructive-button-ink`, `--surface-code`, `--text-code`, `--text-code-muted`; hues (each also has `-tint`) `--persona-slate`, `olive`, `rust`, `plum`, `teal`, `rose`, `gold`, `blue`, `taupe`, `sage`, `mauve`; type & geometry `--font-body`, `--font-display`, `--font-mono`, `--type-caption`..`--type-title`, `--space-xs`..`--space-3xl`, `--radius-sm`, `--radius-md`, `--radius-lg`, `--radius-xl`, `--radius-pill`, `--motion-fast`, `--motion-normal`, `--ease-standard`, `--shadow-float`, `--shadow-popover`, `--scrim`, `--shadow-ink`.
+- **Host verbs (`window.loam`):**
+  - `loam.open(target, event?)` — opens a Loam destination in-shell when framed (side panel on wide desktop, main panel with Back on phone/narrow; pass `where: 'main' | 'side' | 'tab'` or the click `event` to override) and navigates directly when standalone. Targets: `{ file, root?, heading? }` (`root` defaults to `'vault'`, also `'spaces'` or `'@<plugin>'`; files or folders), `{ thread, message? }`, `{ app, path? }`, `{ settings, provider? }`.
+  - `loam.href(target)` — returns the canonical same-origin URL for any `loam.open` target (safe for `<a href>` right-click/middle-click; clicks on Loam links inside Apps are intercepted and routed through `loam.open` automatically).
+  - `loam.draft({ agent?, text })` — opens an unsent chat draft (up to 4,000 chars, optional agent id), both framed and standalone.
+  - `loam.framed`, `loam.theme` (`{ look, mode, options, framed, frame }`), and `loam.onTheme(fn)` (returns unsubscribe).
+- **Frame, zoom, and safe areas:** inside Apps the page loads in a same-origin `<iframe class="apps-embed">` at `/apps?url=%2Fx%2F<id>%2F` under Loam's 64 px Back/title/`⋯` toolbar (full-screen on phone; main or side pane on desktop) with `sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"`. Direct visits at `/x/<id>/` have no toolbar (`loam.framed === false`). Set `frame-ancestors 'self'` in any CSP (`'self'` covers `/loam-app.css`, `/loam-app.js`, and theme fonts). Loam's parent `body { zoom: var(--ui-scale) }` already scales the iframe — do not apply `--ui-scale` again. Use `--loam-safe-top/right/bottom/left` with `viewport-fit=cover`: `--loam-safe-top` is `0px` inside Apps and `env(safe-area-inset-top)` standalone, while bottom/left/right carry the host's insets into the iframe.
+- **Testing:** inspect the app inside the real Apps screen (`/apps?url=%2Fx%2F<id>%2F`) and directly (`/x/<id>/`) at phone (`390×844`) and desktop (`1440×900`) widths, light and dark, and switch themes in Settings › Appearance while open.
+
+**Keep `agent.tool` servers light.** Each open chat spawns its own copy of every enabled `agent.tool` stdio MCP server. Use plain `python3` with stdlib JSON-RPC 2.0 (~5–10 MB PSS at rest, as in `plugins/images/tools/images_mcp.py` or `plugins/sharing/tools/sharing_mcp.py`); never import the `mcp`/`pydantic` SDK (~45 MB per chat). Defer heavy imports inside handlers and run slow calls in a worker thread.
 
 **How it introduces itself.** `description:` is its promise, one plain line
 about what someone gets from it; `screenshots:` are up to six pictures of it
@@ -155,84 +102,30 @@ setting-change notices (`notices: true`). When the plugin is turned off, the
 thread's file, members, and history stay in the vault as an ordinary thread.
 See `docs/plugins.md`.
 
-**When it needs the owner to know something** (a check failed, a spend
-passed a mark, a credential is about to expire), a plugin tells the agent
-the owner chose in Settings › Agents. Call `loam tell "what happened" --by
-<plugin id> --evidence "<where to look>"` from a command, or
-`loam_attention.tell(...)` in Python. Say the fact, not what to do about
-it; the same fact is told once. That agent decides whether the owner hears
-of it. `docs/plugins.md`, "Telling an agent that something needs
-attention".
+**Telling an agent:** call `loam tell "fact" --by <id> --evidence "<where>"` or `loam_attention.tell(...)` in Python to notify the attention agent chosen in Settings › Agents (state the fact once; the agent decides whether to alert the owner; see `docs/plugins.md`).
 
-**Where it goes.** The owner's plugins live in their own plugins folder
-(`paths.plugins` in `bin/loam-config show`), a git repository committed
-every 15 minutes, which updates never touch. A plugin there with the id of
-one Loam ships wins over it. Put a new one there, then turn it on in
-Settings › Plugins or with `mcp__engineer__settings`. A wrong manifest is
-listed as broken with its reason, line by line, and breaks nothing else.
+**Where it goes.** Personal plugins live in `paths.plugins` (`bin/loam-config show`), a git repo auto-committed every 15 minutes and untouched by updates; a same-id plugin there overrides a shipped one. Enable it in Settings › Plugins or via `mcp__engineer__settings`. A broken manifest lists its errors line by line without affecting anything else.
 
-**A theme** is the quickest plugin to make. Copy one Loam ships (in
-`app/public/themes/` of the checkout, `paths.root`; `plain` is the
-simplest, `latte` a full one; a theme from the Market, such as Autumn,
-whose repository its Market page links, also carries its own display font)
-into the plugins folder under a new id,
-change `id` and `name` in its `PLUGIN.md`, rename the id in every
-`:root[data-look="…"]` selector of its `theme.css`, and change the token
-values, light and dark. Keep to the tokens the original sets: the page drops
-any it does not know. A theme may also supply its own offline post-update icon
-(shown in the Chats update banner and at the top of **Settings › What’s new**)
-via `update_icon` in `PLUGIN.md`: `{still, loop?, arrival?, arrival_ms?, when?}`,
-where `still`, `loop`, and `arrival` are relative `.webp`/`.png`/`.avif`/`.jpg`
-paths inside the theme folder (`still` is required for `prefers-reduced-motion`;
-omitting `update_icon` or a non-matching `when: {option-id: choice-id}` falls
-back to Loam’s default 3D sprout). It shows in Settings › Appearance to be chosen; look
-at it at a phone width and a desktop width, light and dark, before calling
-it done.
+**A theme** is the fastest plugin to build: copy a shipped one from `app/public/themes/` (`plain` or `latte`, or a Market theme with custom fonts) into `paths.plugins/<id>/`, update `id`/`name` in `PLUGIN.md`, rename `:root[data-look="…"]` in `theme.css`, and edit only known token values (unknown tokens are dropped). Optional `update_icon` in `PLUGIN.md` (`{still, loop?, arrival?, arrival_ms?, when?}`, relative `.webp`/`.png`/`.avif`/`.jpg` paths; `still` required for reduced motion; unmatched `when: {option-id: choice-id}` falls back to Loam's sprout) customises the post-update icon. Check phone and desktop, light and dark, in Settings › Appearance.
 
-**Sharing it** with someone, by link (one plugin per repository, at its root — the repository's address is enough, because Loam finds the newest release) or in the marketplace, is
-`loam-publishing-to-the-marketplace`.
+**Sharing** by link (one plugin per repo, at root) or in the Market: `loam-publishing-to-the-marketplace`. If no plugin can reach what's needed, see `loam-filing-a-bug-or-feature`.
 
-If a change needs Loam itself to change, because no plugin can reach it, it
-is a feature: report it to Loam's makers, and fix it here only if it cannot
-wait (`loam-filing-a-bug-or-feature`).
-
-A page plugin can add one compact update above the agents in Chats with
-`thread.list.line`, draw its own Apps picture with `apps.icon`, and open a new
-thread with an unsent, pre-filled composer via `loam.commands.run('chat.draft',
-{ text })` (or `{ agent, text }` to pre-select an agent; up to 4,000 characters,
-leaving agent choice and sending to the owner). A server can declare activity
-groups under `touches.facts` and run `LOAM_PLUGIN_FACTS` to read their JSON.
-These four interfaces are new and may change in a later release.
-The full groups and the privacy declaration are in docs/plugins.md.
-
-Chats shows its rows as soon as they are ready. While a returning line starts,
-the host reserves its last measured height in that browser for the current
-layout. The space closes if the plugin returns no line. Restore saved display
-values during activation and refresh them in the background.
-
-### Your Market downloads
-
-A plugin declaring `public-work` in `touches.facts`, with `api.github.com`
-and `raw.githubusercontent.com` in `touches.network`, can read
-`public-work.publications`. Each listing in the owner’s chosen GitHub account
-has an `id`, `name`, `url` and `downloads`. The total includes updates and
-direct GitHub release-file downloads. Zero means none recorded. A missing or
-null value means the total is unavailable. The Market refreshes it nightly.
+**Newer page/server hooks** (`docs/plugins.md`): `thread.list.line` (compact banner above Chats agents; host reserves last measured height across loads, so restore cached display state on activation and refresh in background), `apps.icon` (custom Apps icon), `loam.commands.run('chat.draft', { agent?, text })` (unsent draft up to 4,000 chars), and `touches.facts` + `LOAM_PLUGIN_FACTS` (activity groups, including `public-work.publications` with `api.github.com` + `raw.githubusercontent.com` in `touches.network` for nightly Market download totals `{id, name, url, downloads}`).
 
 ## Thread controls, navigation actions, settings switches, and Markdown editing
 
 These API 0 slots are new and may change.
 
-- Register a `thread.header.action` with `slot: 'control'` to draw a button in the thread header. A side panel gives it `placement: 'menu'` in the thread actions menu. Call `closeMenu()` when choosing that item. Both placements receive the current `thread` and `wide`. A control can open an existing `panel.item` or call `selectView(name)` for a contributed view. A view can supply `dirty(context)` to protect a pending edit when its thread closes. These interfaces are experimental. Omitting the slot keeps an action below the header.
-- Register a `thread.list.action` to draw an action button in the Chats list top bar (when not viewing Archived threads). Its `render({wide, archived, state})` returns a button node or `null`.
-- Register a `thread.menu.item` to add items to a thread row's menu (right-click, touch long-press, or keyboard `ContextMenu`/`Shift+F10`, `source: 'row'`), the open thread's `⋯` menu (`source: 'header'`), and Thread details › Manage (`source: 'details'`). `render({thread, source, panel, wide, archived, anchor, group, close, openSurface, patch})` returns one or more `{id?, label, icon?, sub?, right?, className?, disabled?, danger?, chevron?, run}` descriptors (or DOM nodes). Inside `run`, call `openSurface({key?, title, heading?, width?, anchor?, initialFocus?, centered?, anchored?, fallbackPlacement?, render})` to open or chain a follow-on sheet on phones and anchored popover on desktop through Loam's native menu surface (`back()` returns to the prior surface, `close()` dismisses). Calling `run` without `openSurface` closes the menu.
-- Register a `thread.list.group` to group active (non-archived, unsearched) threads under an expandable inline row drawn with Loam's own `threadRow` inside. `render({threads, wide, archived, query, state})` returns `[{id, title, threadIds, pinned?, pinFirst?, sortAt?, expanded?, pinChildren?, preserveOrder?, face?, titleView?, subtitle?, time?, unread?, className?, ariaDescription?, toggle?, menu?, menuTitle?, renderRow?}]`. Core ignores unknown, archived or already-claimed thread IDs, omits empty groups, leaves unclaimed threads as ordinary rows, flattens during search and in Archived, and restores the full flat list if the plugin fails or is turned off so no thread can be hidden. Set `pinChildren: false` when pinning belongs on the group rather than its members (hides core's Pin item on those threads across row menu, header menu and details). `menu({group, threads, anchor, wide, close, openSurface})` supplies right-click / long-press / keyboard items for the group row and animates pin moves automatically.
-- For small per-owner data that syncs across devices without running a plugin server, use `loam.data.state.get(pluginId)` and `loam.data.state.put(pluginId, value, {base_revision?})` (`GET`/`PUT /api/plugins/<id>/data`, stored outside the plugin folder in `_data/<id>/state.json`, max 64 KiB JSON object, optional optimistic concurrency returning `409` with the current `{value, revision}`). Keep per-device UI state (such as expanded/collapsed groups) in `loam.settings`.
-- **Thread context for plugin MCP tools (`LOAM_THREAD_ID`, `LOAM_AGENT`, `LOAM_SESSION_ID`).** During any thread turn on **Claude Code, Codex, Antigravity, or OpenCode**, Loam passes `LOAM_THREAD_ID`, `LOAM_AGENT`, and `LOAM_SESSION_ID` to every `contributes['agent.tool']` stdio MCP server (including via Codex `env_vars`). During unattended wakes or crons, `LOAM_THREAD_ID` is absent so tools know not to attach cards to a thread and instead target **Settings › Notifications** + plugin Settings.
-- **Pending approval cards & auto-resume (`LOAM_PLUGIN_CARDS_URL`).** To raise an interactive pending card on an agent's behalf that stays synced between a thread, **Settings › Notifications**, and your plugin's Settings screen — without reading `LOAM_BROKER_TOKEN_FILE` — call the token-free, plugin-scoped loopback URL `$LOAM_PLUGIN_CARDS_URL` (`http://127.0.0.1:8933/v1/plugin-cards/<id>`): `POST` with `{html, title?, kicker?, thread_id?, message_id?, persona?, external_id?, dedupe_key?, send?, send_labels?, callback_url?, settings_path?, ttl_seconds?, notify?, resume?}` (deduped by `(plugin, external_id)` or `dedupe_key`), `GET` to list your own cards, `GET`/`PATCH`/`DELETE /<card_id>`, and `POST /<card_id>/resolve` with `{status?, summary?, kind?, post_receipt?, wake?, resume?, resume_prompt?, persona?}`. Cross-plugin access is refused (`403`). Set `resume: {persona?, prompt?, summary?, post_receipt?, wake?, on_statuses?}` (or supply it on `/resolve`) to atomically guard against double-taps (`409`), post a compact `✓ …` receipt (when configured), pass private continuation instructions (`prompt`) to the agent without printing them in thread Markdown, and auto-resume the target persona identically on **Claude Code, Codex, Antigravity, and OpenCode** whether resolved inline in the thread or from Settings. Page modules use `loam.data.cards` (`list`, `get`, `create`, `update`, `resolve`, `remove`), `loam.ui.renderCard(card, opts)`, and `loam.events.on('card.updated', ...)`.
-- Register a `rail.action` to add a workspace action button to the desktop navigation rail (below the section tabs, above Activity and Settings). Provide `{id, title, label?, icon, active?, badge?, onclick}` for a native rail button (or `render({wide, host})` for custom DOM). Use `host.openSheet({kind: '<plugin>:<name>'})` with an `app.overlay` (`slot: 'sheet'`) to open an app-level modal over whatever is on screen without leaving the active chat or list.
-- In `contributes['settings.entry']`, add `control: switch` alongside `choices: ["on", "off"]` to draw a native toggle switch in Settings › Plugins instead of a dropdown; changing a plugin's settings emits `plugin.settings.changed` (`{id, values}`). In `contributes['agent.prompt']`, `contributes['vault.folder']`, and `contributes['thread.file']`, add `when: {setting: <key>, in: [<values>]}` to gate each contribution on a plugin setting (changing that setting re-renders persona instructions and reconfigures active thread files).
-- To add cards to **Settings › Account**, declare `places: [settings.section]` in `PLUGIN.md` and register `loam.places.settings.section.add({ id, group: 'account', slot, title?, order?, when?, render })` in `page/main.js`. Use `slot: 'after-banner'` (the default) for cards between the signed-in banner and **Signing in**, and `slot: 'after-signing-in'` (with `title` for the group heading) for a group after **Signing in**. `render({ slot, back, sheet, account })` returns DOM nodes (or `null`/`[]` to render nothing); `account` provides `{ name, username, email, domain }`. Whenever an enabled plugin renders nodes in either slot, Loam's own-server **This Loam** card and **Hosted Loam** card step aside automatically while the banner, **Signing in**, and **Get in touch** stay. Refresh plugin data on `settings.opened` when `page === 'account' || (opening && page === 'root')`, and stop any polls on `sheet.changing` or `page.leaving`. See `app/docs/plugins/places.md` ("Account cards").
-- In `contributes['web.share_target']`, a server plugin can register to receive files or links shared to Loam from Android's Share sheet (`endpoint`, `accept` list of MIME types/`.ext` and/or `accepts_text: true`, optional `field`, `multiple`, `label`, `description`, `redirect` template such as `/?added={book.id}`, and `error_redirect`, all relative to `/x/<id>`). Loam dynamically merges all enabled plugins into `/manifest.webmanifest`'s single `POST /_share` target; `sw.js` relays matching shares via same-origin `POST /x/<id><endpoint>`, or opens the `/_share` chooser when multiple enabled plugins accept the same type. Turning the plugin off removes its share types; with none enabled, `/manifest.webmanifest` stays unchanged.
-- **Cross-plugin services (`contributes['plugin.service']`).** A server plugin can advertise a versioned loopback HTTP interface (`{interface, version, mount}`, rejecting browser requests that carry `X-Forwarded-Prefix`). To discover enabled providers from another plugin (server, agent tool, or scheduled run), send a token-free `GET` to `$LOAM_PLUGIN_SERVICES_URL` (`http://127.0.0.1:8933/v1/plugin-services` on the loopback plugin gateway), optionally with `?interface=<name>`. It returns `{"services": [{plugin, interface, version, mount, url}]}` — the same shape as the broker's `/v1/plugin-services` — and calling `url` transparently wakes an asleep on-demand provider. If `$LOAM_PLUGIN_SERVICES_URL` is unset (an older Loam) or returns no matching provider, degrade cleanly with no errors. Never read `LOAM_BROKER_TOKEN_FILE` to query the broker: Market review refuses any plugin that reads the broker's token.
-- Register a `files.viewer` with `slot: 'projection'` to edit a Markdown file through a different text view. Match `{root, path, row}` with `when`. Return `{show(raw), write(raw, edited), offsets(raw)}`. The offset map supplies `toSource(offset, assoc)` and `fromSource(offset)` for annotations. The last matching projection is selected when the file opens and stays with that edit. Preserve hidden bytes, line endings and unedited text. Files continues to own the revision check and conflict handling.
+- `thread.header.action` with `slot: 'control'` draws a thread header button (`placement: 'menu'` in a side panel; call `closeMenu()`; receives `{thread, wide}`; can open a `panel.item` or `selectView(name)` with optional `dirty(context)`). Omitting `slot` keeps it below the header.
+- `thread.list.action` draws a Chats list top-bar button (hidden in Archived): `render({wide, archived, state})` returns a button node or `null`.
+- `thread.menu.item` adds items to thread row menus (`source: 'row'`), open thread `⋯` (`'header'`), and Thread details › Manage (`'details'`). `render({thread, source, panel, wide, archived, anchor, group, close, openSurface, patch})` returns `{id?, label, icon?, sub?, right?, className?, disabled?, danger?, chevron?, run}` descriptors (or nodes); `openSurface({key?, title, heading?, width?, anchor?, initialFocus?, centered?, anchored?, fallbackPlacement?, render})` opens/chains a native sheet/popover (`back()`, `close()`).
+- `thread.list.group` groups active (non-archived, unsearched) threads under an expandable inline row: `render({threads, wide, archived, query, state})` returns `[{id, title, threadIds, pinned?, pinFirst?, sortAt?, expanded?, pinChildren?, preserveOrder?, face?, titleView?, subtitle?, time?, unread?, className?, ariaDescription?, toggle?, menu?, menuTitle?, renderRow?}]`. Core ignores unknown/archived/claimed IDs, omits empty groups, flattens on search/Archived, and restores flat rows on failure/disable. `pinChildren: false` moves pinning to the group; `menu({group, threads, anchor, wide, close, openSurface})` supplies group menu items.
+- **Synced small state (no server):** `loam.data.state.get(pluginId)` / `put(pluginId, value, {base_revision?})` (`GET`/`PUT /api/plugins/<id>/data`, `_data/<id>/state.json`, max 64 KiB JSON object, `409` returns `{value, revision}`). Keep per-device UI state in `loam.settings`.
+- **MCP thread context:** during thread turns on Claude Code, Codex, Antigravity, and OpenCode, `contributes['agent.tool']` stdio servers receive `LOAM_THREAD_ID`, `LOAM_AGENT`, and `LOAM_SESSION_ID` (absent on unattended wakes/crons).
+- **Pending approval cards & auto-resume (`$LOAM_PLUGIN_CARDS_URL`):** token-free, plugin-scoped loopback URL (`http://127.0.0.1:8933/v1/plugin-cards/<id>`, `403` cross-plugin): `POST` `{html, title?, kicker?, thread_id?, message_id?, persona?, external_id?, dedupe_key?, send?, send_labels?, callback_url?, settings_path?, ttl_seconds?, notify?, resume?}` (deduped by `(plugin, external_id)` or `dedupe_key`), `GET` list, `GET`/`PATCH`/`DELETE /<card_id>`, `POST /<card_id>/resolve` `{status?, summary?, kind?, post_receipt?, wake?, resume?, resume_prompt?, persona?}`. `resume: {persona?, prompt?, summary?, post_receipt?, wake?, on_statuses?}` guards double-taps (`409`), posts optional `✓` receipt, passes private `prompt`, and auto-resumes across all four providers. Page modules use `loam.data.cards` (`list`, `get`, `create`, `update`, `resolve`, `remove`), `loam.ui.renderCard(card, opts)`, and `loam.events.on('card.updated', ...)`.
+- `rail.action` adds a desktop rail button (below section tabs, above Activity/Settings) via `{id, title, label?, icon, active?, badge?, onclick}` or `render({wide, host})`; pair with `host.openSheet({kind: '<plugin>:<name>'})` + `app.overlay` (`slot: 'sheet'`).
+- In `contributes['settings.entry']`, `control: switch` with `choices: ["on", "off"]` draws a toggle switch and emits `plugin.settings.changed` (`{id, values}`). Gate `agent.prompt`, `vault.folder`, and `thread.file` with `when: {setting: <key>, in: [<values>]}`.
+- **Settings › Account cards:** declare `places: [settings.section]` and register `loam.places.settings.section.add({ id, group: 'account', slot: 'after-banner'|'after-signing-in', title?, order?, when?, render })`. `render({ slot, back, sheet, account })` (`account: {name, username, email, domain}`) steps aside Loam's default This/Hosted Loam cards while keeping banner, Signing in, and Get in touch. Refresh on `settings.opened` (`page === 'account' || (opening && page === 'root')`); stop polls on `sheet.changing`/`page.leaving` (`app/docs/plugins/places.md`).
+- `contributes['web.share_target']` registers Android Share sheet receivers (`endpoint`, `accept`, `accepts_text?`, `field?`, `multiple?`, `label?`, `description?`, `redirect?`, `error_redirect?`, all relative to `/x/<id>`). Merged dynamically into `/manifest.webmanifest`'s `POST /_share`; `sw.js` relays to `/x/<id><endpoint>` or opens `/_share` chooser when multiple plugins match.
+- **Cross-plugin services (`contributes['plugin.service']`):** advertise `{interface, version, mount}` (reject requests carrying `X-Forwarded-Prefix`). Discover via token-free `GET $LOAM_PLUGIN_SERVICES_URL[?interface=<name>]` (`http://127.0.0.1:8933/v1/plugin-services`) → `{"services": [{plugin, interface, version, mount, url}]}`; calling `url` wakes asleep providers. Degrade cleanly if unset/absent; never read `LOAM_BROKER_TOKEN_FILE`.
+- `files.viewer` with `slot: 'projection'` edits Markdown through a custom view: match `{root, path, row}` with `when`, return `{show(raw), write(raw, edited), offsets(raw)}` (`toSource(offset, assoc)`, `fromSource(offset)`). Last matching projection wins; preserve hidden bytes, line endings, and unedited text while Files owns revisions/conflicts.

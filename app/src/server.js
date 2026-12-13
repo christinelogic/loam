@@ -24,6 +24,7 @@ import { createBroker, BrokerNotConfigured } from './broker.js'
 import { createStatic } from './static.js'
 import { createLog, requestId, loggedQuery } from './log.js'
 import { appearanceBoot } from './appearance.js'
+import { renderLoamAppCSS, appAppearanceBoot, renderLoamAppJS } from './app-page.js'
 import { loadThemes, marketThemeCSS, themeFontsCSS } from './themes.js'
 import { INSTALLATION_DEFAULTS } from '../public/installation.js'
 import { createAppMedia } from './app-media.js'
@@ -198,6 +199,30 @@ export function createApp({
       if (pathname === '/themes.css' && ['GET', 'HEAD'].includes(req.method)) {
         res.setHeader('cache-control', 'no-cache')
         return send(res, 200, 'text/css; charset=utf-8', req.method === 'HEAD' ? '' : (await installedThemes()).css)
+      }
+
+      // Stable contract for plugin apps (/x/<id>/): live theme tokens/fonts
+      // and host navigation verbs, served from the app's own origin.
+      if (pathname === '/loam-app.css' && ['GET', 'HEAD'].includes(req.method)) {
+        res.setHeader('cache-control', 'no-cache')
+        if (req.method === 'HEAD') return send(res, 200, 'text/css; charset=utf-8', '')
+        const [fontsCss, tokensCss, themes] = await Promise.all([
+          readFile(path.join(publicDir, 'fonts/fonts.css'), 'utf8').catch(() => ''),
+          readFile(path.join(publicDir, 'tokens.css'), 'utf8'),
+          installedThemes(),
+        ])
+        return send(res, 200, 'text/css; charset=utf-8', renderLoamAppCSS({ fontsCss, tokensCss, themesCss: themes.css }))
+      }
+
+      if (pathname === '/loam-app.js' && ['GET', 'HEAD'].includes(req.method)) {
+        res.setHeader('cache-control', 'no-store')
+        if (req.method === 'HEAD') return send(res, 200, 'text/javascript; charset=utf-8', '')
+        const [sunSource, themes] = await Promise.all([
+          readFile(path.join(publicDir, 'sun.js'), 'utf8'),
+          installedThemes(),
+        ])
+        const boot = await appAppearanceBoot(broker, themes.themes, installation)
+        return send(res, 200, 'text/javascript; charset=utf-8', renderLoamAppJS({ boot, sunSource }))
       }
 
       // Dynamic PWA manifest: merges enabled plugins' `contributes["web.share_target"]`

@@ -1216,6 +1216,47 @@ elsewhere and no `LOAM_PLUGIN_UNITS=1`) the state is `unmanaged`.
 `docs/examples/plugins/echo/`: an `app` whose server answers with what it
 was asked and whose `/crash` exits on purpose.
 
+**An app's page (`/loam-app.css` and `/loam-app.js`, 2026-12-12).** Any server
+plugin serving an HTML page at `/x/<id>/` may opt into Loam's live theme and
+host navigation verbs with two same-origin `<head>` tags — no fallback colours,
+no per-plugin `page/main.js` bridge, and no hard-coded Loam routes:
+
+```html
+<link rel="stylesheet" href="/loam-app.css" />
+<script src="/loam-app.js"></script>
+```
+
+- `/loam-app.css` delivers Loam's core `@font-face` rules, core light/dark
+  tokens (`app/public/tokens.css`), every installed theme, matched
+  `color-scheme`, `--reading-ground` (`--paper-pane` inside a desktop pane;
+  `--paper-page` on phone or standalone), `--loam-safe-top/right/bottom/left`
+  (`--loam-safe-top: 0px` inside Apps where Loam's 64 px toolbar owns the top
+  edge), and a zero-specificity `:where(body)` baseline (`background`, `color`,
+  `font-family`). No UI components or layout rules.
+- `/loam-app.js` applies `data-look`, `data-theme`, `data-option-*`,
+  `data-loam-framed`, `data-loam-frame` (`pane` | `phone` | `standalone`), and
+  the active theme's display fonts before first paint; stays in sync on live
+  theme, mode, option, Market "Try it", and Sun changes (both framed and
+  standalone); updates `<meta name="theme-color">`; and exposes `window.loam`:
+  - `loam.open(target, event?)` — opens `{ file, root?, heading? }` (default
+    `root: 'vault'`, also `'spaces'` or `'@<plugin>'`), `{ thread, message? }`,
+    `{ app, path? }`, or `{ settings, provider? }` smoothly inside Loam's
+    panels when framed (side panel on wide desktop, main panel with Back on
+    phone/narrow; optional `where: 'auto' | 'main' | 'side' | 'tab'`) and by
+    top-level navigation when opened directly at `/x/<id>/`.
+  - `loam.href(target)` — returns the canonical same-origin URL for any
+    `loam.open` target (clicks on Loam links inside Apps are intercepted and
+    routed through `loam.open` so they never hit `frame-ancestors 'none'`).
+  - `loam.draft({ agent?, text })` — opens an unsent chat draft (up to 4,000
+    chars, optional agent id), both framed and standalone.
+  - `loam.framed`, `loam.theme` (`{ look, mode, options, framed, frame }`),
+    and `loam.onTheme(fn)` (returns unsubscribe).
+
+Apps that do not include these files behave identically to before; Loam's host
+bridge (`app/public/app-bridge.js`) validates every message against mounted
+same-origin `/x/` `iframe.apps-embed` frames and pushes theme updates only to
+frames that send the `hello` handshake.
+
 **Python virtual environments across server moves and OS upgrades (2026-11-27).**
 `lib/loam_plugin_env.py` checks every enabled server plugin's runtime
 environment on `reconcile` (at install/migrate/revive, update, boot, and every
