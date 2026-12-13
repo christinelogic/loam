@@ -54,6 +54,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -69,8 +70,34 @@ import loam_worktree as wt
 GRANT_VERSION = 1
 JOB_GRANT_FILE = "accepted-contribution.json"
 TERMS_CHECK_NAME = "Commit sign-off & CLA"
+ACCEPT_SWITCH_KEY = "feedback.accept_enabled"
 DEFAULT_HANDOFF_POLL_S = 5.0
 DEFAULT_HANDOFF_TIMEOUT_S = 7200.0
+
+
+def accept_enabled(config_file: Path | None = None) -> bool:
+    """Single switch gating outside-PR acceptance (default False).
+
+    Reads `[feedback] accept_enabled` fresh from the root-owned install config
+    (`/etc/loam/loam.toml`, or `LOAM_CONFIG` in isolated tests). Returns True
+    only when explicitly set to boolean `true`; no environment-variable bypass.
+    """
+    path = config_file or Path(os.environ.get("LOAM_CONFIG") or str(lc.INSTALL_CONFIG_FILE))
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    fb = raw.get("feedback")
+    return isinstance(fb, dict) and fb.get("accept_enabled") is True
+
+
+def require_accept_enabled() -> None:
+    if not accept_enabled():
+        raise AcceptError(
+            f"Accepting outside contributions is not switched on yet "
+            f"(set `{ACCEPT_SWITCH_KEY} = true` in `/etc/loam/loam.toml` to enable).",
+            code="accept_disabled",
+        )
 
 
 class AcceptError(Exception):
@@ -181,6 +208,7 @@ def grant_path(grant_id: str) -> Path:
 
 
 def save_grant(grant: dict[str, Any]) -> Path:
+    require_accept_enabled()
     if not is_valid_grant(grant):
         raise AcceptError("refused to save invalid acceptance grant", code="bad_grant")
     path = grant_path(grant["grant_id"])
@@ -1159,6 +1187,7 @@ def carry_over_pr(
     job_dir = Path(tempfile.mkdtemp(prefix=f"loam-accept-pr-{pr_number}-"))
 
     try:
+        require_accept_enabled()
         _write_status(status_file, "checking", "Checking sign-off, contributor agreement, and pull request…",
                       pr_number=pr_number)
         if github_mode and github_api is None:
@@ -1488,6 +1517,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--local-only", action="store_true",
                     help="Local bare-remote test mode (skip GitHub API merge/comment)")
     args = ap.parse_args(argv)
+
+    if not accept_enabled():
+        print(json.dumps({
+            "ok": False,
+            "code": "accept_disabled",
+            "message": (
+                f"Accepting outside contributions is not switched on yet "
+                f"(set `{ACCEPT_SWITCH_KEY} = true` in `/etc/loam/loam.toml` to enable)."
+            ),
+        }, indent=2))
+        return 1
 
     project = eng.resolve_project(args.project)
     if project is None:

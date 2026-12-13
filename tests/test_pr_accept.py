@@ -59,6 +59,7 @@ root = Path(tempfile.mkdtemp(prefix="loam-pr-accept-test-"))
 saved_wt = wt.WORKTREES
 saved_lock = loam_lock.LOCK_DIR
 saved_grants_env = os.environ.get("LOAM_ACCEPTED_CONTRIBUTIONS_DIR")
+saved_cfg_env = os.environ.get("LOAM_CONFIG")
 wt.WORKTREES = root / "worktrees"
 loam_lock.LOCK_DIR = root / "locks"
 os.environ["LOAM_ACCEPTED_CONTRIBUTIONS_DIR"] = str(root / "grants")
@@ -141,6 +142,22 @@ def make_pr_ref(origin: Path, base_repo: Path, pr_num: int,
 
 
 try:
+    # -----------------------------------------------------------------------
+    # 0. Accept switch is OFF by default and refuses both CLI/carry_over and save_grant
+    # -----------------------------------------------------------------------
+    check("accept_enabled() is False by default", pr_accept.accept_enabled(), False)
+    proj0, _repo0, _origin0 = make_repo("disabled-check")
+    dis_res = pr_accept.carry_over_pr(proj0, 1, gh_repo="example/loam", github_mode=False)
+    check("carry_over_pr refuses when accept_enabled is False", dis_res.get("code"), "accept_disabled")
+    check("CLI main() exits 1 when accept_enabled is False", pr_accept.main(["--pr", "1"]), 1)
+
+    # Enable the switch in a scratch LOAM_CONFIG for the remaining carry-over tests.
+    orig_cfg_text = Path(saved_cfg_env).read_text(encoding="utf-8") if saved_cfg_env and Path(saved_cfg_env).is_file() else ""
+    enabled_cfg = root / "loam-accept-on.toml"
+    enabled_cfg.write_text(orig_cfg_text + "\n[feedback]\naccept_enabled = true\n", encoding="utf-8")
+    os.environ["LOAM_CONFIG"] = str(enabled_cfg)
+    check("accept_enabled() is True when [feedback] accept_enabled = true", pr_accept.accept_enabled(), True)
+
     # -----------------------------------------------------------------------
     # 1. Unaccepted foreign author is ALWAYS refused, even with valid DCO+CLA
     # -----------------------------------------------------------------------
@@ -514,6 +531,10 @@ finally:
         os.environ.pop("LOAM_ACCEPTED_CONTRIBUTIONS_DIR", None)
     else:
         os.environ["LOAM_ACCEPTED_CONTRIBUTIONS_DIR"] = saved_grants_env
+    if saved_cfg_env is None:
+        os.environ.pop("LOAM_CONFIG", None)
+    else:
+        os.environ["LOAM_CONFIG"] = saved_cfg_env
     shutil.rmtree(root, ignore_errors=True)
 
 print(f"\n{'OK' if fails == 0 else f'{fails} FAILED'}")
