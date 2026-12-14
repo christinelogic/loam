@@ -795,3 +795,17 @@ test('dictation processing status stays single-line in secondary ink and shimmer
   assert.match(barsRule[1], /animation:\s*loamShimmer/)
   assert.match(CSS, /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)\s*\{[\s\S]*?\.take\.cleaning \.take-bars\s*\{[^}]*animation:\s*none/)
 })
+
+test('workspace and pane viewers isolate stacking contexts so editor overlays never paint above app modals', () => {
+  const panelsCss = readFileSync(new URL('../public/panels.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+  const threadsCss = readFileSync(new URL('../public/threads.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+  const commentsCss = readFileSync(new URL('../../plugins/comments/assets/comments.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+
+  assert.match(/\n\.desk\s*\{([^}]*)\}/.exec(CSS)?.[1] ?? '', /isolation:\s*isolate/, '.desk must isolate workspace z-indexes below app.overlay modals')
+  assert.match(/\n\.fs-split\s*\{([^}]*)\}/.exec(CSS)?.[1] ?? '', /isolation:\s*isolate/, '.fs-split must isolate non-Markdown side panel overlays')
+  assert.match(/\.fs-custom-view\s*\{([^}]*)\}/.exec(panelsCss)?.[1] ?? '', /isolation:\s*isolate/, '.fs-custom-view must isolate custom file viewer overlays')
+  assert.match(/\.fs-custom-view\s+\.dc\s*\{([^}]*)\}/.exec(panelsCss)?.[1] ?? '', /isolation:\s*auto/, '.fs-custom-view .dc must hand stacking back to .fs-custom-view so editor scrims still cover .panel-history-back')
+  assert.match(/\.phone-workspace\s*\{([^}]*)\}/.exec(panelsCss)?.[1] ?? '', /isolation:\s*isolate/, '.phone-workspace must isolate phone workspace z-indexes below app.overlay modals')
+  assert.match(/\.tt-thread\s*\{([^}]*)\}/.exec(threadsCss)?.[1] ?? '', /isolation:\s*isolate/, '.tt-thread must isolate thread-local overlays without trapping sibling task/configuration scrims')
+  assert.match(/\.dc\s*\{([^}]*)\}/.exec(commentsCss)?.[1] ?? '', /isolation:\s*isolate/, '.dc must self-isolate editor overlays when mounted outside .fs-custom-view')
+})

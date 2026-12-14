@@ -118,7 +118,10 @@
   @keyframes panel-back-arrive { from { opacity:0; margin-inline-end:-32px; } to { opacity:1; margin-inline-end:0; } }
 }
 .fs-custom-view,.fs-custom-content { position:relative; display:flex; flex-direction:column; flex:1; min-width:0; min-height:0; }
-.fs-custom-view { --viewer-back-left:max(12px,var(--pane-lead,0px)); }
+.fs-custom-view { --viewer-back-left:max(12px,var(--pane-lead,0px)); isolation:isolate; }
+/* Let .fs-custom-view own the pane stacking context so editor scrims/sheets
+   still layer above .panel-history-back (z-index: 4) without leaking outside. */
+.fs-custom-view .dc { isolation:auto; }
 .fs-custom-view > .panel-history-back { position:absolute; z-index:4; inset-inline-start:var(--viewer-back-left); top:15px; width:38px; height:38px; }
 .fs-custom-view > .panel-history-back ~ .fs-custom-content { --pane-lead:calc(var(--viewer-back-left) + 42px); }
 .fs-custom-view > .panel-history-back + .fs-custom-rename { padding-inline-start:calc(var(--viewer-back-left) + 46px); }
@@ -130,4 +133,5 @@
 }
 
 .phone-workspace, .phone-list, .phone-panel { flex:1; min-height:0; display:flex; flex-direction:column; }
+.phone-workspace { isolation:isolate; }
 .phone-panel[hidden] { display:none; }

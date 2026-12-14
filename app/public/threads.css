@@ -131,7 +131,7 @@
 .tt-list .tt-archived-head .display { min-width:0; }
 .tt-fixture { padding:6px 20px; font-size:11px; color:var(--paper-ink-3); }
 .tt-preview-exit { margin-left:10px; }
-.tt-thread { min-width:0; }
+.tt-thread { min-width:0; isolation:isolate; }
 .tt-thread .tt-title { flex:1; min-width:0; max-width:none; }
 .tt-head > .headspace { flex:0; }
 .tt-header-actions { display:inline-flex; align-items:center; gap:inherit; flex:none; min-height:1px; }

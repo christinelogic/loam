@@ -38,6 +38,7 @@
   font-family: var(--font-body, Figtree, system-ui, sans-serif);
   overflow: hidden;
   overflow: clip;
+  isolation: isolate;
 }
 .dc-host { height: 100%; min-height: 0; display: flex; flex-direction: column; }
 .dc-host > .dc { flex: 1; }

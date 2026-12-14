@@ -522,3 +522,20 @@ have never met.
   rather than relying on unscaled `frame.locator().click()`. See
   `test/app-page.test.js`, `test/app-page-browser.mjs`, and
   `docs/evidence/app-page-contract/README.md`.
+- **Workspace and pane stacking-context containment** (`public/style.css`,
+  `public/panels.css`, `public/threads.css`, `plugins/comments/assets/comments.css`):
+  `.desk`, `.phone-workspace`, `.fs-custom-view`, `.fs-split`, `.tt-thread`, and
+  `.dc` set `isolation: isolate` so pane-local overlays (such as the Markdown
+  editor's `.dc-toc`, `.dc-selbar`, `.dc-menu`, `.dc-drawer`, `.dc-scrim`,
+  `.dc-sheet`, `.dc-toast`, and `.dc-panel-toast`) stay below sibling
+  `app.overlay` modals (Market `z: 8/9`, Chat board `z: 11/12`, core
+  scrims/dialogs `z: 8/9`, toasts `z: 130`). `.pane` itself stays unisolated so
+  thread-owned viewport scrims (`.tt-tasks-scrim`, `.tt-configuration-scrim`,
+  `z: 20`) still cover both panes in split view, while `.fs-custom-view .dc {
+  isolation: auto }` lets `.fs-custom-view` own the file viewer's stacking
+  context so `.dc-scrim` (`z: 44`) and `.dc-sheet` (`z: 45`) still layer above
+  sibling `.panel-history-back` (`z: 4`). Top-layer `menuSurface` popovers,
+  `<dialog>.showModal()` modals, and body-portaled plugin dialogs
+  (`.dc-dlg-scrim`, `.sh-dlg-scrim`, `.image-view`, `.visual-view`) remain
+  unaffected. See `test/style.test.js` and
+  `plugins/comments/test/editor-overlays-browser.mjs`.
